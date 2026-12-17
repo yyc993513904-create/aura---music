@@ -1,4 +1,31 @@
 {
-  "version": 1,
-  "tracks": []
+  "tracks": [
+    {
+      "id": "cc0_first_snow",
+      "title": "First Snow",
+      "artist": "HoliznaCC0",
+      "album": "Lo-Fi and Chill (CC0)",
+      "file": "first_snow.m4a",
+      "cover": "cover_first_snow.jpg",
+      "durationMs": 174108
+    },
+    {
+      "id": "cc0_blue_skies",
+      "title": "Blue Skies",
+      "artist": "HoliznaCC0",
+      "album": "Happy Lo-Fi (CC0)",
+      "file": "blue_skies.m4a",
+      "cover": "cover_blue_skies.jpg",
+      "durationMs": 175572
+    },
+    {
+      "id": "cc0_low_under_the_stars",
+      "title": "Low Under the Stars",
+      "artist": "pickentcode",
+      "album": "Relaxing Lo-Fi (CC0)",
+      "file": "low_under_the_stars.m4a",
+      "cover": "cover_under_stars.jpg",
+      "durationMs": 145723
+    }
+  ]
 }

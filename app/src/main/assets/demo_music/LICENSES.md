@@ -1,25 +1,13 @@
-# Bundled Demo Music Licenses (`assets/demo_music/`)
+# Bundled Demo Audio Licenses
 
-Place 4–6 explicitly licensed (original, artist-authorized, or CC0 / royalty-free redistributable) AAC/M4A tracks and square JPG covers in this directory, register them in `manifest.json`, and document each track's exact license and attribution below before publishing a release build.
+All audio files bundled in `app/src/main/assets/demo_music/` are dedicated to the public domain under **Creative Commons Zero 1.0 Universal (CC0 1.0)** — legally clear for commercial use, modification, and redistribution inside this MIT-licensed open-source application.
 
-## Manifest Schema (`manifest.json`)
-```json
-{
-  "version": 1,
-  "tracks": [
-    {
-      "id": "demo_01",
-      "title": "Track Title",
-      "artist": "Artist Name",
-      "album": "Aura Spatial Demo",
-      "durationMs": 210000,
-      "file": "track_01.m4a",
-      "cover": "cover_01.jpg",
-      "license": "CC0 1.0 Universal"
-    }
-  ]
-}
-```
+All bundled square cover images (`cover_*.jpg`) are original procedural artworks created specifically for Aura Music (MIT / CC0).
 
-## Track Attribution Log
-_(Add each bundled track's title, author, source URL, and license terms here.)_
+| File | Track | Artist | License | Source URL |
+| --- | --- | --- | --- | --- |
+| `first_snow.m4a` | First Snow | HoliznaCC0 | CC0 1.0 Universal (Public Domain) | https://opengameart.org/content/lo-fi-and-chill-collection |
+| `blue_skies.m4a` | Blue Skies | HoliznaCC0 | CC0 1.0 Universal (Public Domain) | https://opengameart.org/content/happy-lo-fi-lofi-collection |
+| `low_under_the_stars.m4a` | Low Under the Stars | pickentcode | CC0 1.0 Universal (Public Domain) | https://opengameart.org/content/relaxing-lo-fi-songs |
+
+License text: https://creativecommons.org/publicdomain/zero/1.0/

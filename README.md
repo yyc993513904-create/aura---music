@@ -8,7 +8,7 @@ Aura Music reimagines listening and focusing in **Shared Space** as a calm, tact
 
 ---
 
-## What's New in V1.2.0
+## What's New in V1.2.1
 
 1. **Native PICO Spatial Glass & Apple Music–Inspired Stereoscopic Overhaul (`AuraMotionArt.kt`, `NowPlayingComponents.kt`, `HomePage.kt`)**
    - Lowered backdrop tint to `0.36` on PICO OS 6's native frosted-glass window container (`materialbackground=1`), letting real room passthrough breathe behind the cover art while eliminating distracting background motion.
@@ -35,7 +35,8 @@ Aura Music reimagines listening and focusing in **Shared Space** as a calm, tact
 5. **Pluggable, Legally Clear Audio Source Layer (`SourcePolicy.kt`, `LocalMusicRepository.kt`, `MediaBridge.kt`)**
    - **Full-Path Spotify Spatial Companion**: connects via Spotify PKCE BYOK (`auramusic://callback`) and Android `MediaSession` (`playFromSearch` + silent background wake), routing personal playlists, search, and discovery tracks directly to Spotify without 2D window popups.
    - **Local Music Folder (`本地曲库`)**: uses Android SAF (`ACTION_OPEN_DOCUMENT_TREE`, zero storage permissions) to scan user-owned MP3/M4A/FLAC/WAV/OGG folders with embedded album art extraction and full real-time Spatial Soundstage DSP.
-   - **Universal External Player Control & Optional Bundled Demo**: controls Spotify, Apple Music, 汽水音乐 (`com.luna.music`), and other Android music apps via standard `MediaSession` APIs, and supports optional licensed demo manifests in `assets/demo_music/`.
+   - **Bundled CC0 1.0 Lo-Fi Demo Tracks (`assets/demo_music/`)**: ships 3 full-length 48kHz stereo public-domain Lo-Fi tracks (*First Snow*, *Blue Skies* by HoliznaCC0; *Low Under the Stars* by pickentcode — all CC0 1.0, full attribution in `assets/demo_music/LICENSES.md`) with custom minimalist cover art, playable offline right out of the box through all 4 Spatial Soundstage DSP modes.
+   - **Universal External Player Control**: controls Spotify, Apple Music, 汽水音乐 (`com.luna.music`), and other Android music apps via standard `MediaSession` APIs.
    - **Public Metadata & Previews**: track discovery, 30-second previews, and synced lyrics come from public catalog APIs (iTunes / Deezer / LRCLIB). Experimental third-party sources are strictly compiled out (`ENABLE_EXPERIMENTAL_SOURCES = false`) by default and in all Release builds.
 
 ---

@@ -906,6 +906,17 @@ fun WindowContainerScope.HomePage() {
             }
         }
         launch {
+            if (directState.isActive && directState.currentTrack?.source == "Bundled") {
+                lyricsPayload = LyricsPayload(
+                    trackKey = activeTrackKey,
+                    lines = emptyList(),
+                    isSynced = false,
+                    isInstrumental = true,
+                    source = "Bundled"
+                )
+                isLoadingLyrics = false
+                return@launch
+            }
             isLoadingLyrics = true
             val base = MusicCatalogRepository.fetchLyrics(
                 trackKey = activeTrackKey,
