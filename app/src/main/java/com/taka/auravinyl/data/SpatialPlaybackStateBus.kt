@@ -7,6 +7,20 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
+ * Live 3-band + beat-pulse audio energy snapshot emitted by SpatialAudioProcessor (~30fps).
+ * Drives stereoscopic Z-axis cover breathing, ambient halo pulse, and the floating lyrics light filament.
+ */
+data class AudioEnergySnapshot(
+    val bass: Float = 0f,
+    val mid: Float = 0f,
+    val treble: Float = 0f,
+    val energy: Float = 0f,
+    val beatPulse: Float = 0f,
+    val isLivePcm: Boolean = false,
+    val timestampMs: Long = 0L,
+)
+
+/**
  * Shared real-time playback & lyrics snapshot synchronized across PICO OS 6 Shared Space
  * multi-window containers (Main Aura Music Window + Detached Floating Spatial Lyrics Bar).
  */
@@ -34,6 +48,9 @@ object SpatialPlaybackStateBus {
     private val _snapshot = MutableStateFlow(SpatialNowPlayingSnapshot())
     val snapshot: StateFlow<SpatialNowPlayingSnapshot> = _snapshot.asStateFlow()
 
+    private val _audioEnergy = MutableStateFlow(AudioEnergySnapshot())
+    val audioEnergy: StateFlow<AudioEnergySnapshot> = _audioEnergy.asStateFlow()
+
     private val _isFloatingLyricsOpen = MutableStateFlow(false)
     val isFloatingLyricsOpen: StateFlow<Boolean> = _isFloatingLyricsOpen.asStateFlow()
 
@@ -54,6 +71,10 @@ object SpatialPlaybackStateBus {
 
     fun publish(snapshot: SpatialNowPlayingSnapshot) {
         _snapshot.value = snapshot
+    }
+
+    fun publishAudioEnergy(energy: AudioEnergySnapshot) {
+        _audioEnergy.value = energy
     }
 
     fun setFloatingLyricsOpen(open: Boolean) {

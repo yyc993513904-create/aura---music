@@ -11,6 +11,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -43,6 +44,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -130,26 +134,26 @@ fun WindowContainerScope.FloatingLyricsWindow() {
                 maxWidth = 1040.dp,
                 maxHeight = 260.dp,
             )
-            .clip(RoundedCornerShape(34.dp))
+            .clip(RoundedCornerShape(32.dp))
             .background(
                 Brush.horizontalGradient(
                     listOf(
-                        cDeep.copy(alpha = 0.84f),
-                        Color(0xD40A0E1A),
-                        cPrimary.copy(alpha = 0.28f),
+                        cDeep.copy(alpha = 0.40f),
+                        Color.Black.copy(alpha = 0.34f),
+                        cPrimary.copy(alpha = 0.18f),
                     )
                 )
             )
             .border(
-                width = 1.2.dp,
+                width = 1.dp,
                 brush = Brush.linearGradient(
                     listOf(
-                        Color.White.copy(alpha = 0.36f),
-                        cAccent.copy(alpha = 0.22f),
-                        Color.White.copy(alpha = 0.14f),
+                        Color.White.copy(alpha = 0.26f),
+                        cAccent.copy(alpha = 0.16f),
+                        Color.White.copy(alpha = 0.08f),
                     )
                 ),
-                shape = RoundedCornerShape(34.dp)
+                shape = RoundedCornerShape(32.dp)
             )
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
@@ -171,9 +175,8 @@ fun WindowContainerScope.FloatingLyricsWindow() {
                 modifier = Modifier
                     .size(72.dp)
                     .offset(z = 16.dp)
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(cPrimary.copy(alpha = 0.35f))
-                    .border(1.dp, Color.White.copy(alpha = 0.28f), RoundedCornerShape(18.dp))
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(cPrimary.copy(alpha = 0.28f))
                     .auraHover()
                     .clickable {
                         interactionTick++
@@ -228,8 +231,8 @@ fun WindowContainerScope.FloatingLyricsWindow() {
                             .filter { it.isNotBlank() && it != "等待播放曲目" }
                             .joinToString("  ·  ")
                             .ifBlank { "Aura 悬浮空间歌词" },
-                        color = Color.White.copy(alpha = 0.62f),
-                        fontSize = 12.sp,
+                        color = Color.White.copy(alpha = 0.60f),
+                        fontSize = 13.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -260,8 +263,8 @@ fun WindowContainerScope.FloatingLyricsWindow() {
                                 Text(
                                     text = "正在同步时间轴歌词...",
                                     color = Color.White.copy(alpha = 0.80f),
-                                    fontSize = 22.sp,
-                                    fontWeight = FontWeight.Medium,
+                                    fontSize = 20.sp,
+                                    fontWeight = FontWeight.Normal,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
@@ -270,9 +273,9 @@ fun WindowContainerScope.FloatingLyricsWindow() {
                                 Text(
                                     text = mainText,
                                     color = Color.White,
-                                    fontSize = 25.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    lineHeight = 31.sp,
+                                    fontSize = 28.sp,
+                                    fontWeight = FontWeight.Normal,
+                                    lineHeight = 34.sp,
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis
                                 )
@@ -280,15 +283,15 @@ fun WindowContainerScope.FloatingLyricsWindow() {
                                     Text(
                                         text = transText,
                                         color = cAccent.copy(alpha = 0.96f),
-                                        fontSize = 14.5.sp,
+                                        fontSize = 13.sp,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 } else if (nextLine != null) {
                                     Text(
                                         text = nextLine.text,
-                                        color = Color.White.copy(alpha = 0.42f),
-                                        fontSize = 13.5.sp,
+                                        color = Color.White.copy(alpha = 0.40f),
+                                        fontSize = 13.sp,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
@@ -298,8 +301,8 @@ fun WindowContainerScope.FloatingLyricsWindow() {
                                 Text(
                                     text = if (snapshot.isPlaying) "前奏聆听中 · 即将进入首句" else "轻点播放继续聆听",
                                     color = Color.White.copy(alpha = 0.88f),
-                                    fontSize = 21.sp,
-                                    fontWeight = FontWeight.Medium,
+                                    fontSize = 20.sp,
+                                    fontWeight = FontWeight.Normal,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
@@ -307,7 +310,7 @@ fun WindowContainerScope.FloatingLyricsWindow() {
                                     Text(
                                         text = "即将演唱：${nextLine.text}",
                                         color = Color.White.copy(alpha = 0.48f),
-                                        fontSize = 13.5.sp,
+                                        fontSize = 13.sp,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
@@ -317,15 +320,15 @@ fun WindowContainerScope.FloatingLyricsWindow() {
                                 Text(
                                     text = if (snapshot.lyricsPayload?.isInstrumental == true) "纯音乐 · 沉浸聆听" else snapshot.title,
                                     color = Color.White.copy(alpha = 0.92f),
-                                    fontSize = 23.sp,
-                                    fontWeight = FontWeight.Medium,
+                                    fontSize = 20.sp,
+                                    fontWeight = FontWeight.Normal,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
                                     text = snapshot.artist,
                                     color = Color.White.copy(alpha = 0.56f),
-                                    fontSize = 14.sp,
+                                    fontSize = 13.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
@@ -350,26 +353,19 @@ fun WindowContainerScope.FloatingLyricsWindow() {
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(100.dp))
-                                .auraHover()
-                                .background(
-                                    if (snapshot.bilingualEnabled) cAccent.copy(alpha = 0.28f)
-                                    else Color.White.copy(alpha = 0.10f)
-                                )
-                                .border(
-                                    1.dp,
-                                    if (snapshot.bilingualEnabled) cAccent.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.20f),
-                                    RoundedCornerShape(100.dp)
-                                )
-                                .clickable {
-                                    interactionTick++
-                                    SpatialPlaybackStateBus.onToggleBilingual?.invoke()
-                                }
-                                .padding(horizontal = 10.dp, vertical = 7.dp)
+                        GlassCircleButton(
+                            size = 36.dp,
+                            containerColor = if (snapshot.bilingualEnabled) Color.White else Color.White.copy(alpha = 0.12f),
+                            onClick = {
+                                interactionTick++
+                                SpatialPlaybackStateBus.onToggleBilingual?.invoke()
+                            }
                         ) {
-                            Text("译", color = Color.White, fontSize = 12.sp)
+                            Text(
+                                "译",
+                                color = if (snapshot.bilingualEnabled) Color(0xFF0A0D16) else Color.White,
+                                fontSize = 13.sp
+                            )
                         }
 
                         GlassCircleButton(size = 36.dp, onClick = {
@@ -379,9 +375,8 @@ fun WindowContainerScope.FloatingLyricsWindow() {
                             AuraIcon(AuraIconKind.Previous, tint = Color.White, size = 15.dp)
                         }
                         GlassCircleButton(
-                            size = 42.dp,
-                            containerColor = Color.White.copy(alpha = 0.92f),
-                            borderColor = Color.White,
+                            size = 44.dp,
+                            containerColor = Color.White.copy(alpha = 0.94f),
                             onClick = {
                                 interactionTick++
                                 SpatialPlaybackStateBus.onTogglePlay?.invoke()
@@ -404,9 +399,8 @@ fun WindowContainerScope.FloatingLyricsWindow() {
 
                 // Close detached floating lyrics window cleanly
                 GlassCircleButton(
-                    size = 34.dp,
+                    size = 36.dp,
                     containerColor = Color.White.copy(alpha = 0.12f),
-                    borderColor = Color.White.copy(alpha = 0.24f),
                     onClick = {
                         SpatialPlaybackStateBus.setFloatingLyricsOpen(false)
                         runCatching { navigator.closeWindowContainer() }
@@ -417,13 +411,24 @@ fun WindowContainerScope.FloatingLyricsWindow() {
             }
         }
 
-        // Whisper-thin luminous progress hairline along the bottom rim
+        // Isolated leaf composable for 30Hz PCM audio filament -> zero root-window recomposition!
+        if (snapshot.isPlaying) {
+            FloatingLyricsAudioFilament(
+                accentColor = cAccent,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .padding(horizontal = 32.dp, vertical = 11.dp)
+                    .height(10.dp)
+            )
+        }
+
         if (progressFraction > 0f) {
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
                     .fillMaxWidth()
-                    .padding(horizontal = 28.dp, vertical = 6.dp)
+                    .padding(horizontal = 28.dp, vertical = 5.dp)
                     .height(2.5.dp)
                     .clip(RoundedCornerShape(100.dp))
                     .background(Color.White.copy(alpha = 0.14f))
@@ -438,6 +443,39 @@ fun WindowContainerScope.FloatingLyricsWindow() {
                         )
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun FloatingLyricsAudioFilament(
+    accentColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    val audioEnergyState = SpatialPlaybackStateBus.audioEnergy.collectAsState()
+    Canvas(modifier = modifier) {
+        val audioEnergy = audioEnergyState.value
+        if (!audioEnergy.isLivePcm) return@Canvas
+        val barCount = 28
+        val gap = 4.dp.toPx()
+        val bw = ((size.width - gap * (barCount - 1)) / barCount).coerceAtLeast(2f)
+        val centerIdx = (barCount - 1) / 2f
+        for (i in 0 until barCount) {
+            val dist = kotlin.math.abs(i - centerIdx) / centerIdx
+            val bandVal = when {
+                dist < 0.35f -> audioEnergy.bass * 0.78f + audioEnergy.beatPulse * 0.35f
+                dist < 0.70f -> audioEnergy.mid * 0.85f + audioEnergy.energy * 0.25f
+                else -> audioEnergy.treble * 0.80f + audioEnergy.energy * 0.20f
+            }
+            val envelope = (1f - dist * 0.55f) * (0.18f + bandVal.coerceIn(0f, 1f) * 0.82f)
+            val h = (size.height * envelope).coerceIn(2f, size.height)
+            val x = i * (bw + gap)
+            drawRoundRect(
+                color = if (dist < 0.45f) accentColor.copy(alpha = 0.50f + 0.42f * envelope) else Color.White.copy(alpha = 0.32f + 0.40f * envelope),
+                topLeft = Offset(x, size.height - h),
+                size = Size(bw, h),
+                cornerRadius = CornerRadius(bw / 2f, bw / 2f)
+            )
         }
     }
 }

@@ -37,6 +37,7 @@ data class CatalogTrack(
     val previewUrl: String? = null,
     val spotifyUri: String? = null,
     val source: String = "Apple",
+    val localUri: String? = null,
 )
 
 data class MusicVideoItem(
@@ -134,6 +135,7 @@ object MusicCatalogRepository {
 
     suspend fun fetchSpotifyPlaylistDetail(playlistId: String): SpotifyPlaylistDetail? {
         playlistCache[playlistId]?.let { return it }
+
         return withContext(Dispatchers.IO) {
             val html = httpGet("https://open.spotify.com/embed/playlist/$playlistId") ?: return@withContext null
             val markerStart = "<script id=\"__NEXT_DATA__\" type=\"application/json\">"
@@ -203,6 +205,7 @@ object MusicCatalogRepository {
         if (trackId.isBlank()) return null
         spotifyTrackArtCache[trackId]?.let { return it.ifBlank { null } }
 
+
         return withContext(Dispatchers.IO) {
             val encoded = URLEncoder.encode("https://open.spotify.com/track/$trackId", "UTF-8")
             val body = httpGet("https://open.spotify.com/oembed?url=$encoded")
@@ -231,6 +234,7 @@ object MusicCatalogRepository {
         if (title.isBlank()) return null
         val key = "$title|$artist|$album"
         artworkUrlCache[key]?.let { return it.ifBlank { null } }
+
 
         return withContext(Dispatchers.IO) {
             val cleanTitle = cleanTrackName(title)
@@ -274,6 +278,7 @@ object MusicCatalogRepository {
         if (title.isBlank()) {
             return LyricsPayload(trackKey, emptyList(), isSynced = false, isInstrumental = false)
         }
+
 
         return withContext(Dispatchers.IO) {
             val cleanTitle = cleanTrackName(title)
@@ -404,6 +409,20 @@ object MusicCatalogRepository {
         return trimmed
     }
 
+    private val metadataLyricRegex = Regex(
+        """^(作词|作曲|编曲|词|曲|演唱|原唱|制作人?|监制|混音|母带|录音|和声|吉他|贝斯|鼓|弦乐|钢琴|出品|发行|统筹|企划|文案|封面|OP|SP|Lyricist|Composer|Arranger|Producer)\s*[:：]""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private fun isLeadingMetadataLine(text: String, index: Int): Boolean {
+        if (index > 7) return false
+        val t = text.trim()
+        if (t.isBlank()) return true
+        if (metadataLyricRegex.containsMatchIn(t)) return true
+        if (index <= 1 && t.contains(" - ") && t.length <= 48) return true
+        return false
+    }
+
     private fun parseLrc(raw: String): List<LyricLine> {
         val result = mutableListOf<LyricLine>()
         raw.lines().forEach { line ->
@@ -424,17 +443,20 @@ object MusicCatalogRepository {
                 result.add(LyricLine(min * 60_000L + sec * 1_000L + ms, text))
             }
         }
-        return result.sortedBy { it.timeMs }
+        val sorted = result.sortedBy { it.timeMs }
+        val filtered = sorted.filterIndexed { idx, line -> !isLeadingMetadataLine(line.text, idx) }
+        return filtered.ifEmpty { sorted }
     }
 
     // --- Batch Bilingual Lyrics Translation (EN/JA/KO -> Natural Chinese) ---
 
     suspend fun translateLyricsToChinese(trackKey: String, lines: List<LyricLine>): List<LyricLine> {
         if (lines.isEmpty()) return lines
-        // Skip if lyrics are already predominantly Chinese
-        val sampleText = lines.take(8).joinToString("") { it.text }
+        // Skip only if lyrics are predominantly Chinese AND contain no Japanese kana or Korean hangul
+        val sampleText = lines.take(10).joinToString("") { it.text }
+        val hasKanaOrHangul = sampleText.any { it.code in 0x3040..0x30FF || it.code in 0xAC00..0xD7AF }
         val cjkCount = sampleText.count { it.code in 0x4E00..0x9FFF }
-        if (sampleText.isNotEmpty() && cjkCount.toFloat() / sampleText.length > 0.35f) {
+        if (!hasKanaOrHangul && sampleText.isNotEmpty() && cjkCount.toFloat() / sampleText.length > 0.35f) {
             return lines
         }
 
@@ -443,6 +465,8 @@ object MusicCatalogRepository {
                 return lines.mapIndexed { i, l -> l.copy(translation = cached[i].ifBlank { null }) }
             }
         }
+
+        if (!SourcePolicy.experimentalEnabled) return lines
 
         return withContext(Dispatchers.IO) {
             val translated = MutableList(lines.size) { "" }
@@ -573,7 +597,8 @@ object MusicCatalogRepository {
             return stream
         }
 
-        // 2. Second Priority: Strictly verified Bilibili Official MV (MUST match BOTH title AND artist, 1-10min, zero blacklist!)
+        // 2. Experimental fallback (compile-time disabled in release builds)
+        if (!SourcePolicy.experimentalEnabled) return null
         val biliItems = withContext(Dispatchers.IO) {
             searchBilibiliMvs("$cleanTitle $primaryArtist Official MV", appendMv = false)
                 .ifEmpty { searchBilibiliMvs("$cleanTitle $primaryArtist MV", appendMv = false) }
@@ -612,19 +637,37 @@ object MusicCatalogRepository {
 
     // --- 4 Curated Discovery Channels (replaces seasonal Christmas-only chart!) ---
 
+    private suspend fun fetchItunesCuratedQueries(queries: List<String>, perQuery: Int = 4): List<CatalogTrack> = coroutineScope {
+        val defs = queries.map { q -> async(Dispatchers.IO) { searchItunesTracks(q).take(perQuery) } }
+        val seen = HashSet<String>()
+        defs.flatMap { it.await() }.filter { seen.add(it.title.lowercase()) }.take(20)
+    }
+
     suspend fun fetchDiscoveryChannel(channelIndex: Int): List<CatalogTrack> {
         channelCache[channelIndex]?.let { return it }
+        val useSpotifyEmbed = SpotifyApiClient.state.value.isConnected
         val result = when (channelIndex) {
-            0 -> coroutineScope {
-                // 华语精选: pull top crisp Chinese tracks from iTunes HK across beloved artists
-                val queries = listOf("周杰伦 晴天 七里香", "陈奕迅 富士山下 十年", "林俊杰 江南 修炼爱情", "方大同 爱爱爱 特别的人", "陶喆 爱很简单 就是爱你", "邓紫棋 光年之外 泡沫")
-                val defs = queries.map { q -> async(Dispatchers.IO) { searchItunesTracks(q).take(4) } }
-                val seen = HashSet<String>()
-                defs.flatMap { it.await() }.filter { seen.add(it.title.lowercase()) }.take(20)
-            }
-            1 -> fetchSpotifyPlaylistDetail("37i9dQZF1DXcBWIGoYBM5M")?.tracks?.take(24).orEmpty()
-            2 -> fetchSpotifyPlaylistDetail("37i9dQZF1DWT8aqnwgRt92")?.tracks?.take(24).orEmpty()
-            3 -> fetchSpotifyPlaylistDetail("37i9dQZF1DXdfOcg1fm0VG")?.tracks?.take(24).orEmpty()
+            0 -> fetchItunesCuratedQueries(
+                listOf("周杰伦 晴天 七里香", "陈奕迅 富士山下 十年", "林俊杰 江南 修炼爱情", "方大同 爱爱爱 特别的人", "陶喆 爱很简单 就是爱你", "邓紫棋 光年之外 泡沫")
+            )
+            1 -> (if (useSpotifyEmbed) fetchSpotifyPlaylistDetail("37i9dQZF1DXcBWIGoYBM5M")?.tracks?.take(24).orEmpty() else emptyList())
+                .ifEmpty {
+                    fetchItunesCuratedQueries(
+                        listOf("The Weeknd Blinding Lights", "Taylor Swift Cruel Summer", "Bruno Mars Die With A Smile", "Billie Eilish Birds of a Feather", "Coldplay Viva La Vida")
+                    )
+                }
+            2 -> (if (useSpotifyEmbed) fetchSpotifyPlaylistDetail("37i9dQZF1DWT8aqnwgRt92")?.tracks?.take(24).orEmpty() else emptyList())
+                .ifEmpty {
+                    fetchItunesCuratedQueries(
+                        listOf("YOASOBI Idol 夜に駆ける", "Kenshi Yonezu Lemon Kick Back", "Radwimps Sparkle 前前前世", "Aimer 残響散歌", "LiSA 紅蓮華")
+                    )
+                }
+            3 -> (if (useSpotifyEmbed) fetchSpotifyPlaylistDetail("37i9dQZF1DXdfOcg1fm0VG")?.tracks?.take(24).orEmpty() else emptyList())
+                .ifEmpty {
+                    fetchItunesCuratedQueries(
+                        listOf("Hans Zimmer Interstellar Time", "Joe Hisaishi Summer Spirited Away", "Genshin Impact HOYO-MiX", "Hollow Knight Christopher Larkin", "Zelda Breath of the Wild")
+                    )
+                }
             else -> fetchTrendingTracks()
         }
         if (result.isNotEmpty()) {
@@ -636,6 +679,8 @@ object MusicCatalogRepository {
     // --- Full-song direct audio stream resolver for in-app search playback ---
 
     suspend fun resolveFullAudioStream(title: String, artist: String): ResolvedVideoStream? {
+        if (!SourcePolicy.experimentalEnabled) return null
+        Log.i(TAG, "resolveFullAudioStream invoked for '$title' - '$artist'")
         val key = "${title.trim()}|${artist.trim()}"
         audioStreamCache[key]?.takeIf { !it.isExpired() }?.let { return it }
         val cleanTitle = cleanTrackName(title)
@@ -784,12 +829,16 @@ object MusicCatalogRepository {
         if (clean.isBlank()) return@coroutineScope emptyList()
         mvSearchCache[clean]?.let { return@coroutineScope it }
 
-        val biliDef = async(Dispatchers.IO) { searchBilibiliMvs(clean, appendMv = true) }
         val itunesDef = async(Dispatchers.IO) { searchItunesMvs(clean) }
-
-        val bili = biliDef.await().filterNot { item ->
-            val low = "${item.title} ${item.author}".lowercase()
-            low.contains("新闻联播") || low.contains("央视新闻") || low.contains("新闻频道")
+        val bili = if (SourcePolicy.experimentalEnabled) {
+            async(Dispatchers.IO) { searchBilibiliMvs(clean, appendMv = true) }
+                .await()
+                .filterNot { item ->
+                    val low = "${item.title} ${item.author}".lowercase()
+                    low.contains("新闻联播") || low.contains("央视新闻") || low.contains("新闻频道")
+                }
+        } else {
+            emptyList()
         }
         val itunes = itunesDef.await()
         val combined = (bili + itunes).take(16)
@@ -957,6 +1006,7 @@ object MusicCatalogRepository {
             return res
         }
         val bvid = item.bvid ?: return null
+
         return withContext(Dispatchers.IO) {
             val cookie = ensureBiliCookie()
             val hdrs = mapOf(

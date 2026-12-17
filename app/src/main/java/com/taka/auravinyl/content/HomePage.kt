@@ -64,6 +64,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.BlendMode
@@ -97,14 +98,19 @@ import com.pico.spatial.ui.platform.containers.LocalSpatialNavigator
 import com.pico.spatial.ui.platform.containers.OpenStageResult
 import com.pico.spatial.ui.platform.containers.StageStyle
 import com.pico.spatial.ui.platform.containers.WindowContainerScope
+import com.taka.auravinyl.data.AudioEnergySnapshot
 import com.taka.auravinyl.data.BilibiliAccountState
 import com.taka.auravinyl.data.BilibiliAuthManager
 import com.taka.auravinyl.data.CatalogTrack
+import com.taka.auravinyl.data.LocalFolderPickerBridge
+import com.taka.auravinyl.data.LocalMusicRepository
+import com.taka.auravinyl.data.LocalMusicState
 import com.taka.auravinyl.data.LyricsPayload
 import com.taka.auravinyl.data.MusicCatalogRepository
 import com.taka.auravinyl.data.MusicVideoItem
 import com.taka.auravinyl.data.RemoteImageCache
 import com.taka.auravinyl.data.ResolvedVideoStream
+import com.taka.auravinyl.data.SourcePolicy
 import com.taka.auravinyl.data.SpatialNowPlayingSnapshot
 import com.taka.auravinyl.data.SpatialPlaybackStateBus
 import com.taka.auravinyl.data.SpotifyAccountState
@@ -115,11 +121,15 @@ import com.taka.auravinyl.data.SpotifyPlaylistDetail
 import com.taka.auravinyl.data.SpotifyUserPlaylist
 import com.taka.auravinyl.data.rememberRemoteBitmap
 import com.taka.auravinyl.data.rememberTrackArtworkBitmap
+import com.taka.auravinyl.media.AmbientScene
+import com.taka.auravinyl.media.AmbientSoundscapeEngine
+import com.taka.auravinyl.media.AmbientSoundscapeState
 import com.taka.auravinyl.media.DirectPlayerState
 import com.taka.auravinyl.media.MediaBridge
 import com.taka.auravinyl.media.NowPlayingState
 import com.taka.auravinyl.media.QueueTrack
 import com.taka.auravinyl.media.SpatialAudioEngine
+import com.taka.auravinyl.media.SpatialSoundstageMode
 import com.taka.auravinyl.platform.DebugBridge
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -144,6 +154,8 @@ private object AuraWindowSessionState {
 
 private sealed class OpenedCollection {
     data object LikedSongs : OpenedCollection()
+    data object LocalFolder : OpenedCollection()
+    data object BundledDemo : OpenedCollection()
     data class UserPlaylist(val playlist: SpotifyUserPlaylist) : OpenedCollection()
     data class CuratedPlaylist(val playlist: SpotifyCuratedPlaylist) : OpenedCollection()
 }
@@ -159,6 +171,9 @@ fun WindowContainerScope.HomePage() {
     val isInteractive by mediaBridge.isInteractive.collectAsState()
     val spotifyAccount by SpotifyApiClient.state.collectAsState()
     val biliAccount by BilibiliAuthManager.state.collectAsState()
+    val localMusic by LocalMusicRepository.state.collectAsState()
+    val isQishuiInstalled = remember(context) { mediaBridge.isPackageInstalled("com.luna.music") }
+    val previewNotifiedIds = remember { mutableSetOf<String>() }
 
     val directEngine = remember {
         SpatialAudioEngine(
@@ -178,15 +193,17 @@ fun WindowContainerScope.HomePage() {
     var restoringFullWindow by AuraWindowSessionState.restoringFullWindowState
     var miniShowOverlay by remember { mutableStateOf(false) }
 
-    // Bilibili Account QR Login Dialog & preferred MV quality
+    // Bilibili Account QR Login Dialog, Spotify BYOK & Spatial Soundstage/Focus Sanctuary modal
     var showBiliDialog by remember { mutableStateOf(false) }
     var showSpotifyByokDialog by remember { mutableStateOf(false) }
+    var showSoundSanctuaryDialog by remember { mutableStateOf(false) }
     var preferredMvQn by remember { mutableIntStateOf(120) }
 
-    // Shared Space multi-window & cinema passthrough dimming state
+    // Shared Space multi-window & ambient focus state (30Hz audioEnergy is collected ONLY inside leaf visualizers!)
     val spatialNavigator = LocalSpatialNavigator.current
     val isFloatingLyricsOpen by SpatialPlaybackStateBus.isFloatingLyricsOpen.collectAsState()
     val isCinemaDimmed by SpatialPlaybackStateBus.isCinemaDimmed.collectAsState()
+    val ambientState by AmbientSoundscapeEngine.state.collectAsState()
     val isSpotifyInstalled = remember(context) {
         runCatching { context.packageManager.getPackageInfo("com.spotify.music", 0); true }.getOrDefault(false)
     }
@@ -277,12 +294,12 @@ fun WindowContainerScope.HomePage() {
                 if (stream != null) {
                     activeVideoStream = stream
                 } else {
-                    mvError = "主源解析受限，请点右侧其他 MV 源"
+                    mvError = if (SourcePolicy.experimentalEnabled) "主源解析受限，请点右侧其他 MV 源" else "暂无可用 MV 预览"
                 }
             } else {
                 selectedMv = null
                 activeVideoStream = null
-                mvError = "未找到相关 MV，可以精简歌名再搜"
+                mvError = if (SourcePolicy.experimentalEnabled) "未找到相关 MV，可以精简歌名再搜" else "暂无可用 MV 预览"
             }
         }
     }
@@ -303,7 +320,7 @@ fun WindowContainerScope.HomePage() {
             if (stream != null) {
                 activeVideoStream = stream
             } else {
-                mvError = "该源暂不可用，请重试或换一条 MV"
+                mvError = if (SourcePolicy.experimentalEnabled) "该源暂不可用，请重试或换一条 MV" else "暂无可用 MV 预览"
             }
         }
     }
@@ -353,13 +370,11 @@ fun WindowContainerScope.HomePage() {
                 offsetUri = if (!contextUri.isNullOrBlank()) offsetUri else null
             )
             if (res == SpotifyConnectResult.Success) {
-                showToast("后台静默播放：$title")
                 return
             }
 
             // Level 2: Silently wake background SpotifyService (NO 2D window!) & wait for Connect device
             if (res == SpotifyConnectResult.NoActiveDevice) {
-                showToast("正在后台静默唤醒 Spotify...")
                 if (mediaBridge.hasSpotifySession()) {
                     mediaBridge.resumePlayback()
                 } else {
@@ -375,7 +390,6 @@ fun WindowContainerScope.HomePage() {
                         offsetUri = if (!contextUri.isNullOrBlank()) offsetUri else null
                     )
                     if (retryRes == SpotifyConnectResult.Success) {
-                        showToast("后台静默播放：$title")
                         return
                     }
                 }
@@ -384,7 +398,6 @@ fun WindowContainerScope.HomePage() {
 
         // Level 3: Fallback if OS force-stopped Spotify or guest mode
         mediaBridge.playSpotifyUriAndReturn("$fallbackUri:play")
-        showToast("正在激活 Spotify 并切回空间界面：$title")
     }
 
     fun playCatalogTrackInSpace(
@@ -392,54 +405,117 @@ fun WindowContainerScope.HomePage() {
         queue: List<CatalogTrack>,
         contextUri: String? = null,
     ) {
-        val spUri = track.spotifyUri
-        val canUseSpotifyBackend = !spUri.isNullOrBlank() &&
-            spUri.startsWith("spotify:track:") &&
-            (spotifyAccount.isConnected || isSpotifyInstalled)
-        if (canUseSpotifyBackend) {
-            directEngine.deactivate()
-            val queueUris = buildList {
-                add(spUri)
-                val startIdx = queue.indexOfFirst { it.id == track.id }
-                if (startIdx >= 0) {
-                    queue.drop(startIdx + 1)
-                        .mapNotNull { it.spotifyUri?.takeIf { u -> u.startsWith("spotify:track:") } }
-                        .take(20)
-                        .forEach { add(it) }
-                }
-            }
-            scope.launch {
-                dispatchSpotifySilently(
-                    trackUris = queueUris,
-                    contextUri = contextUri,
-                    offsetUri = spUri,
-                    fallbackUri = spUri,
-                    title = track.title,
-                    artist = track.artist
-                )
-            }
+        // 1. Bundled licensed demo or user's local SAF audio -> always play directly with Spatial DSP
+        if (!track.localUri.isNullOrBlank()) {
+            directEngine.playTrack(track, queue)
             activeTab = TAB_NOW_PLAYING
             return
         }
-        directEngine.playTrack(track, queue)
-        showToast("空间直连正在加载：${track.title}")
-        activeTab = TAB_NOW_PLAYING
+
+        // 2. Spotify App control path (when Spotify is connected or installed) —
+        // ALWAYS route non-local tracks through Spotify instead of third-party streams or 30s previews!
+        val spUri = track.spotifyUri?.takeIf { it.startsWith("spotify:track:") }
+        if (spotifyAccount.isConnected || isSpotifyInstalled) {
+            directEngine.deactivate()
+            activeTab = TAB_NOW_PLAYING
+            if (spUri != null) {
+                val queueUris = buildList {
+                    add(spUri)
+                    val startIdx = queue.indexOfFirst { it.id == track.id }
+                    if (startIdx >= 0) {
+                        queue.drop(startIdx + 1)
+                            .mapNotNull { it.spotifyUri?.takeIf { u -> u.startsWith("spotify:track:") } }
+                            .take(20)
+                            .forEach { add(it) }
+                    }
+                }
+                scope.launch {
+                    dispatchSpotifySilently(
+                        trackUris = queueUris,
+                        contextUri = contextUri,
+                        offsetUri = spUri,
+                        fallbackUri = spUri,
+                        title = track.title,
+                        artist = track.artist
+                    )
+                }
+            } else {
+                // Catalog / discovery track without spotifyUri -> resolve on Spotify API or background Spotify search
+                scope.launch {
+                    val resolvedUri = if (spotifyAccount.isConnected) {
+                        val query = listOf(track.title, track.artist)
+                            .filter { it.isNotBlank() }
+                            .joinToString(" ")
+                        SpotifyApiClient.searchTracks(context, query)
+                            .firstOrNull { !it.spotifyUri.isNullOrBlank() }
+                            ?.spotifyUri
+                    } else null
+
+                    if (!resolvedUri.isNullOrBlank()) {
+                        dispatchSpotifySilently(
+                            trackUris = listOf(resolvedUri),
+                            contextUri = null,
+                            offsetUri = resolvedUri,
+                            fallbackUri = resolvedUri,
+                            title = track.title,
+                            artist = track.artist
+                        )
+                    } else {
+                        if (!mediaBridge.hasSpotifySession()) {
+                            mediaBridge.wakeSpotifyInBackgroundSilently()
+                            for (attempt in 0 until 4) {
+                                delay(400L)
+                                mediaBridge.refreshSessions()
+                                if (mediaBridge.hasSpotifySession()) break
+                            }
+                        }
+                        val ok = mediaBridge.playInSpotifyBackground(track.title, track.artist, track.album)
+                        if (!ok) {
+                            showToast("未找到 Spotify 对应曲目，请检查 Spotify 是否已登录")
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        // 3. Experimental debug full-stream path (opt-in only)
+        if (SourcePolicy.experimentalEnabled) {
+            directEngine.playTrack(track, queue)
+            activeTab = TAB_NOW_PLAYING
+            return
+        }
+
+        // 4. Release compliant fallback (no Spotify installed/connected): official 30s preview or guide to Bundled/Local
+        if (!track.previewUrl.isNullOrBlank()) {
+            directEngine.playTrack(track, queue)
+            if (previewNotifiedIds.add(track.id)) {
+                showToast("试听片段 · 完整播放请连接 Spotify / 外部播放器，或使用本地曲库")
+            }
+            activeTab = TAB_NOW_PLAYING
+        } else if (localMusic.bundledTracks.isNotEmpty()) {
+            showToast("该曲目暂无试听，已切换至精选曲目")
+            directEngine.playTrack(localMusic.bundledTracks.first(), localMusic.bundledTracks)
+            activeTab = TAB_NOW_PLAYING
+        } else {
+            showToast("完整播放请连接 Spotify / 外部播放器，或使用本地曲库")
+        }
     }
 
     fun playSpotifyContextSmart(playlistUri: String, title: String) {
         if (!spotifyAccount.isConnected && !isSpotifyInstalled) {
-            // Guest / judge headset without Spotify: fall back gracefully to direct spatial audio
             val fallbackTracks = MusicCatalogRepository.curatedPlaylists
                 .firstOrNull { playlistUri.contains(it.playlistId) }
                 ?.let { playlistDetails[it.playlistId]?.tracks }
                 .orEmpty()
+                .ifEmpty { localMusic.bundledTracks }
                 .ifEmpty { channelTracks[0].orEmpty() }
             if (fallbackTracks.isNotEmpty()) {
-                directEngine.playTrack(fallbackTracks.first(), fallbackTracks)
-                showToast("空间直连开播：$title")
-                activeTab = TAB_NOW_PLAYING
+                playCatalogTrackInSpace(fallbackTracks.first(), fallbackTracks)
                 return
             }
+            showToast("完整播放请连接 Spotify / 外部播放器，或使用本地曲库")
+            return
         }
         directEngine.deactivate()
         scope.launch {
@@ -461,7 +537,6 @@ fun WindowContainerScope.HomePage() {
                 )
             }
             SpatialPlaybackStateBus.setFloatingLyricsOpen(false)
-            showToast("已收起独立悬浮歌词窗")
         } else {
             runCatching {
                 spatialNavigator.openWindowContainer(
@@ -469,7 +544,6 @@ fun WindowContainerScope.HomePage() {
                     "floating_lyrics",
                     Bundle()
                 )
-                showToast("已拆出独立悬浮歌词窗 · 可自由拖放至空间任意位置")
             }.onFailure { e ->
                 android.util.Log.w("AuraSpatial", "openWindowContainer failed", e)
                 showToast("拆出悬浮歌词窗失败，请重试")
@@ -482,7 +556,7 @@ fun WindowContainerScope.HomePage() {
         if (target == SpatialPlaybackStateBus.isCinemaDimmed.value) return
         scope.launch {
             if (target) {
-                val res = runCatching {
+                val openResult = runCatching {
                     spatialNavigator.openStage(
                         SpatialPlaybackStateBus.CINEMA_DIM_STAGE_ID,
                         StageStyle.Mixed,
@@ -492,19 +566,40 @@ fun WindowContainerScope.HomePage() {
                 }.onFailure { e ->
                     android.util.Log.w("AuraSpatial", "openStage cinema dim failed", e)
                 }.getOrNull()
-                android.util.Log.i("AuraSpatial", "openStage cinema dim result=$res")
-                SpatialPlaybackStateBus.setCinemaDimmed(true)
-                showToast(
-                    if (res is OpenStageResult.Allowed) "已开启空间影院暗场"
-                    else "已开启沉浸暗场模式"
-                )
+                android.util.Log.i("AuraSpatial", "openStage cinema dim result=$openResult")
+                if (openResult is OpenStageResult.Allowed) {
+                    SpatialPlaybackStateBus.setCinemaDimmed(true)
+                } else {
+                    showToast("开启沉浸暗场失败，请重试")
+                }
             } else {
                 runCatching { spatialNavigator.closeStage() }
                     .onFailure { e -> android.util.Log.w("AuraSpatial", "closeStage failed", e) }
                 SpatialPlaybackStateBus.setCinemaDimmed(false)
-                showToast("已恢复明亮空间透视")
             }
         }
+    }
+
+    /**
+     * Enters Shared-Space Companion Mode: shrinks player to a 340x340 floating Mini Cover
+     * and detaches the 760x186 Floating Lyrics bar WITHOUT calling openStage(), so other
+     * Shared Space apps (Mac PICO Connect, Browser, Docs) remain visible right beside Aura Music!
+     */
+    fun enterSpaceCompanionMode(withRainAmbience: Boolean = false) {
+        showSoundSanctuaryDialog = false
+        isMvFullscreen = false
+        activeTab = TAB_NOW_PLAYING
+        miniShowOverlay = false
+        if (withRainAmbience) {
+            AmbientSoundscapeEngine.selectScene(AmbientScene.RAIN)
+        }
+        if (SpatialPlaybackStateBus.isCinemaDimmed.value) {
+            toggleCinemaDimming(forceTarget = false)
+        }
+        if (!SpatialPlaybackStateBus.isFloatingLyricsOpen.value) {
+            toggleFloatingLyricsWindow()
+        }
+        isMiniMode = true
     }
 
     fun addTrackToSpotifyQueue(track: CatalogTrack) {
@@ -572,13 +667,14 @@ fun WindowContainerScope.HomePage() {
             if (isMiniMode) miniShowOverlay = !miniShowOverlay
         }
         DebugBridge.onOpenBiliDialog = { show ->
-            if (show) {
+            if (!SourcePolicy.experimentalEnabled) {
+                showBiliDialog = false
+            } else if (show) {
                 showBiliDialog = true
                 if (!biliAccount.isConnected) {
                     BilibiliAuthManager.startQrLogin(context) {
                         scope.launch {
                             showBiliDialog = false
-                            showToast("B 站已登录，正在无缝升级当前 MV 画质...")
                             selectedMv?.let { selectAndPlayMv(it, qn = 120, preservePosition = true) }
                         }
                     }
@@ -611,8 +707,36 @@ fun WindowContainerScope.HomePage() {
         DebugBridge.onToggleFloatingLyrics = { toggleFloatingLyricsWindow() }
         DebugBridge.onToggleCinemaDim = { toggleCinemaDimming() }
         DebugBridge.onOpenByokDialog = { show -> showSpotifyByokDialog = show }
+        DebugBridge.onOpenSanctuaryDialog = { show -> showSoundSanctuaryDialog = show }
+        DebugBridge.onSetSoundstage = { idx ->
+            val mode = SpatialSoundstageMode.entries.getOrNull(idx) ?: SpatialSoundstageMode.SPATIAL_WIDE
+            directEngine.setSoundstageMode(mode)
+        }
+        DebugBridge.onSetAmbientScene = { idx ->
+            val scene = AmbientScene.entries.getOrNull(idx) ?: AmbientScene.OFF
+            AmbientSoundscapeEngine.selectScene(scene)
+        }
+        DebugBridge.onEnterCompanion = { withRain -> enterSpaceCompanionMode(withRainAmbience = withRain) }
+        DebugBridge.onPlayQuickIndex = { idx ->
+            val tracks = localMusic.bundledTracks
+                .ifEmpty { localMusic.localTracks }
+                .ifEmpty { channelTracks[0].orEmpty() }
+                .ifEmpty { spotifyAccount.topTracks }
+            val target = tracks.getOrNull(idx)
+            if (target != null) {
+                playCatalogTrackInSpace(target, tracks)
+            }
+        }
+        LocalFolderPickerBridge.onFolderPicked = { treeUri ->
+            scope.launch {
+                LocalMusicRepository.onTreeFolderSelected(context, treeUri)
+            }
+        }
         DebugBridge.onDumpState = {
+            val energyNow = SpatialPlaybackStateBus.audioEnergy.value
             "tab=$activeTab mini=$isMiniMode miniOverlay=$miniShowOverlay mvFull=$isMvFullscreen biliDlg=$showBiliDialog " +
+                "sanctuaryDlg=$showSoundSanctuaryDialog soundstage=${directState.soundstageMode} ambient=${ambientState.scene}(${(ambientState.volume * 100).toInt()}%) " +
+                "pcmLive=${energyNow.isLivePcm} bass=${"%.2f".format(energyNow.bass)} beat=${"%.2f".format(energyNow.beatPulse)} " +
                 "floatingLyrics=${SpatialPlaybackStateBus.isFloatingLyricsOpen.value} cinemaDim=${SpatialPlaybackStateBus.isCinemaDimmed.value} " +
                 "byokDlg=$showSpotifyByokDialog webApiLiked=$webApiLiked lyrics=${lyricsPayload?.lines?.size ?: 0}(synced=${lyricsPayload?.isSynced}) " +
                 "pos=${livePositionMs}ms dur=${activeDurationMs}ms view=${view.width}x${view.height}"
@@ -622,7 +746,9 @@ fun WindowContainerScope.HomePage() {
         }
         view.viewTreeObserver.addOnWindowFocusChangeListener(focusListener)
         onDispose {
+            LocalFolderPickerBridge.onFolderPicked = null
             runCatching { view.viewTreeObserver.removeOnWindowFocusChangeListener(focusListener) }
+            AmbientSoundscapeEngine.stop()
             directEngine.deactivate()
             mediaBridge.stop()
         }
@@ -638,8 +764,12 @@ fun WindowContainerScope.HomePage() {
     }
 
     LaunchedEffect(Unit) {
+        RemoteImageCache.init(context)
+        LocalMusicRepository.initAndLoad(context)
         SpotifyApiClient.init(context)
-        BilibiliAuthManager.init(context)
+        if (SourcePolicy.experimentalEnabled) {
+            BilibiliAuthManager.init(context)
+        }
     }
 
     LaunchedEffect(restoringFullWindow) {
@@ -707,16 +837,16 @@ fun WindowContainerScope.HomePage() {
         }
     }
 
-    // Position ticker (always syncs initial/updated position immediately; halts loop when headset sleeps!)
-    LaunchedEffect(isInteractive, isDirectMode, directState.positionMs, mediaState.isPlaying, mediaState.basePositionMs, mediaState.lastPositionUpdateElapsedMs) {
+    // Position ticker (stable coroutine keys — never cancels/restarts every 220ms!)
+    LaunchedEffect(isInteractive, isDirectMode, activeIsPlaying, mediaState.basePositionMs, mediaState.lastPositionUpdateElapsedMs) {
         if (!isDraggingSeek) {
-            livePositionMs = if (isDirectMode) directState.positionMs else mediaState.currentPositionMs()
+            livePositionMs = if (isDirectMode) directEngine.state.value.positionMs else mediaState.currentPositionMs()
         }
         if (!isInteractive) return@LaunchedEffect
         while (true) {
             if (!mediaBridge.refreshInteractiveState()) break
             if (!isDraggingSeek) {
-                livePositionMs = if (isDirectMode) directState.positionMs else mediaState.currentPositionMs()
+                livePositionMs = if (isDirectMode) directEngine.state.value.positionMs else mediaState.currentPositionMs()
             }
             delay(if (activeIsPlaying) 220L else 1200L)
         }
@@ -747,11 +877,6 @@ fun WindowContainerScope.HomePage() {
         val resolved = MusicCatalogRepository.resolveCanvasVideoStream(activeTitle, activeArtist)
         canvasStream = resolved
         isLoadingCanvas = false
-        if (resolved != null) {
-            showToast("已匹配官方 MV 动态画面")
-        } else {
-            showToast("该曲暂无官方 MV · 已启用 3D 空间光影动效")
-        }
     }
 
     // Upgrade artwork + fetch clean synced lyrics (decoupled from bilingualEnabled so toggling "译" NEVER flashes loading!)
@@ -816,15 +941,20 @@ fun WindowContainerScope.HomePage() {
         spotifyAccount.recentlyPlayed,
         spotifyAccount.topTracks,
         spotifyAccount.likedSongs,
+        localMusic.bundledTracks,
+        localMusic.localTracks,
         channelTracks[0]
     ) {
         if (spotifyAccount.isConnected) {
             spotifyAccount.recentlyPlayed
                 .ifEmpty { spotifyAccount.topTracks }
                 .ifEmpty { spotifyAccount.likedSongs }
+                .ifEmpty { localMusic.bundledTracks }
                 .ifEmpty { channelTracks[0].orEmpty() }
         } else {
-            channelTracks[0].orEmpty()
+            localMusic.bundledTracks
+                .ifEmpty { localMusic.localTracks }
+                .ifEmpty { channelTracks[0].orEmpty() }
         }
     }
 
@@ -980,7 +1110,7 @@ fun WindowContainerScope.HomePage() {
             ) {
                 Row(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(14.dp))
+                        .clip(RoundedCornerShape(16.dp))
                         .auraHover()
                         .clickable { activeTab = TAB_NOW_PLAYING }
                         .padding(end = 6.dp),
@@ -1061,7 +1191,7 @@ fun WindowContainerScope.HomePage() {
         modifier = Modifier
             .fillMaxSize()
             .then(windowSizeModifier)
-            .clip(RoundedCornerShape(if (isMiniMode) 38.dp else 34.dp))
+            .clip(RoundedCornerShape(32.dp))
     ) {
         if (isMiniMode) {
             MiniCoverStage(
@@ -1092,8 +1222,12 @@ fun WindowContainerScope.HomePage() {
                 onNext = { if (isDirectMode) directEngine.skipNext() else mediaBridge.skipNext() },
                 isFloatingLyricsOpen = isFloatingLyricsOpen,
                 onToggleFloatingLyrics = { toggleFloatingLyricsWindow() },
+                ambientScene = ambientState.scene,
                 onExpand = {
                     miniShowOverlay = false
+                    if (SpatialPlaybackStateBus.isCinemaDimmed.value) {
+                        toggleCinemaDimming(forceTarget = false)
+                    }
                     isMiniMode = false
                     restoringFullWindow = true
                 }
@@ -1121,7 +1255,7 @@ fun WindowContainerScope.HomePage() {
                             Color.White.copy(alpha = if (isMvFullscreen) 0.10f else 0.20f)
                         )
                     ),
-                    shape = RoundedCornerShape(34.dp)
+                    shape = RoundedCornerShape(32.dp)
                 )
         )
 
@@ -1139,6 +1273,7 @@ fun WindowContainerScope.HomePage() {
                     activeDurationMs = activeDurationMs,
                     activeIsPlaying = activeIsPlaying,
                     isInteractive = isInteractive,
+                    suppressZDepth = showSoundSanctuaryDialog || showBiliDialog || showSpotifyByokDialog,
                     activeTrackKey = activeTrackKey,
                     isTrackLiked = webApiLiked ?: mediaState.isLiked,
                     canToggleLike = !isIdleNowPlaying && (mediaState.likeAction != null || (spotifyAccount.isConnected && mediaState.mediaId.contains("track:"))),
@@ -1148,18 +1283,19 @@ fun WindowContainerScope.HomePage() {
                     canvasStream = canvasStream,
                     onToggleMotionCover = {
                         motionCoverEnabled = !motionCoverEnabled
-                        showToast(if (motionCoverEnabled) "已开启 3D 动态视频封面" else "已切回超清静态封面")
                     },
                     bilingualEnabled = bilingualEnabled,
                     onToggleBilingual = {
                         bilingualEnabled = !bilingualEnabled
-                        showToast(if (bilingualEnabled) "已开启双语歌词翻译" else "已切回纯原版歌词")
                     },
                     isFloatingLyricsOpen = isFloatingLyricsOpen,
                     onToggleFloatingLyrics = { toggleFloatingLyricsWindow() },
-                    isCinemaDimmed = isCinemaDimmed,
-                    onToggleCinemaDim = { toggleCinemaDimming() },
-                    livePositionMs = livePositionMs,
+                    soundstageMode = directState.soundstageMode,
+                    ambientState = ambientState,
+                    onOpenSoundSanctuary = { showSoundSanctuaryDialog = true },
+                    onEnterCompanionMode = { enterSpaceCompanionMode(withRainAmbience = false) },
+                    isLoadingQuickStart = isLoadingChannel && quickStartTracks.isEmpty(),
+                    positionProvider = { livePositionMs },
                     isDraggingSeek = isDraggingSeek,
                     dragSeekFraction = dragSeekFraction,
                     onSeekDrag = { f ->
@@ -1217,8 +1353,7 @@ fun WindowContainerScope.HomePage() {
                     onSkipSpotifyQueueItem = { q ->
                         directEngine.deactivate()
                         mediaBridge.skipToQueueItem(q.queueId)
-                        showToast("已切换：${q.title}")
-                    },
+                                            },
                     onSelectDirectQueueIndex = { idx -> directEngine.playQueueIndex(idx) },
                     onPlayQuickTrack = { track, list -> playCatalogTrackInSpace(track, list) },
                     onPlayLikedQuick = {
@@ -1240,32 +1375,20 @@ fun WindowContainerScope.HomePage() {
                     onSwitchBackToSpotify = {
                         directEngine.deactivate()
                         mediaBridge.resumePlayback()
-                        showToast("已切回 Spotify 队列")
                     },
-                    onGrantPermission = { mediaBridge.openNotificationListenerSettings() },
                     onCycleSource = { mediaBridge.cycleSource() },
-                    onEnterMiniMode = {
-                        isMvFullscreen = false
-                        isMiniMode = true
-                    },
                     onToggleShuffle = {
-                        if (mediaBridge.toggleShuffle()) {
-                            showToast(mediaState.shuffleAction?.name ?: "已切换随机播放")
-                        } else {
+                        if (!mediaBridge.toggleShuffle()) {
                             showToast("请先播放 Spotify 曲目后再切换随机")
                         }
                     },
                     onToggleRepeat = {
-                        if (mediaBridge.toggleRepeat()) {
-                            showToast(mediaState.repeatLabel.ifBlank { "已切换循环模式" })
-                        } else {
+                        if (!mediaBridge.toggleRepeat()) {
                             showToast("请先播放 Spotify 曲目后再切换循环")
                         }
                     },
                     onStartRadio = {
-                        if (mediaBridge.startRadio()) {
-                            showToast("已开启 Spotify 相似曲目电台")
-                        } else {
+                        if (!mediaBridge.startRadio()) {
                             showToast("当前音源暂未提供相似电台指令")
                         }
                     },
@@ -1300,20 +1423,46 @@ fun WindowContainerScope.HomePage() {
                 TAB_LIBRARY -> LibraryQueueScreen(
                     state = mediaState,
                     spotifyAccount = spotifyAccount,
+                    isSpotifyInstalled = isSpotifyInstalled,
+                    isQishuiInstalled = isQishuiInstalled,
+                    localMusic = localMusic,
+                    onPickLocalFolder = {
+                        if (!LocalFolderPickerBridge.pickFolder()) {
+                            showToast("暂无法打开系统文件选择器")
+                        }
+                    },
+                    onRescanLocalFolder = {
+                        scope.launch { LocalMusicRepository.scanSavedFolder(context, forceRefresh = true) }
+                    },
+                    onOpenLocalFolder = { openedCollection = OpenedCollection.LocalFolder },
+                    onOpenBundledDemo = { openedCollection = OpenedCollection.BundledDemo },
+                    onOpenQishui = {
+                        directEngine.deactivate()
+                        val attached = mediaBridge.openOrControl("com.luna.music")
+                        if (attached) {
+                            activeTab = TAB_NOW_PLAYING
+                        } else {
+                            showToast("已打开汽水音乐，开始播放后切回 Aura 即可空间接管")
+                        }
+                    },
+                    auraFeaturedTracks = quickStartTracks,
+                    onOpenDiscoveryChannel = { ch ->
+                        userTouchedChannel = true
+                        discoveryChannel = ch
+                        activeTab = TAB_SEARCH
+                    },
                     onConnectSpotify = {
                         if (!SpotifyApiClient.hasUsableClientId(context)) {
                             showSpotifyByokDialog = true
                             showToast("请先配置你的 Spotify Client ID（PKCE 安全授权）")
                         } else {
                             SpotifyApiClient.startLogin(context)
-                            showToast("正在打开 Spotify 授权页...")
-                        }
+                                                    }
                     },
                     onRefreshSpotify = {
                         scope.launch {
                             SpotifyApiClient.refreshPersonalLibrary(context)
-                            showToast("已同步你的 Spotify 个人曲库")
-                        }
+                                                    }
                     },
                     onDisconnectSpotify = {
                         SpotifyApiClient.logout(context)
@@ -1337,13 +1486,14 @@ fun WindowContainerScope.HomePage() {
                                 when (col) {
                                     OpenedCollection.LikedSongs -> {
                                         val added = SpotifyApiClient.loadMoreLikedSongs(context)
-                                        if (added > 0) showToast("已继续加载 $added 首红心曲目")
-                                    }
+                                                                            }
                                     is OpenedCollection.UserPlaylist -> {
                                         val updated = SpotifyApiClient.loadMorePlaylistTracks(context, col.playlist.id)
                                         userPlaylistTracks[col.playlist.id] = updated
                                     }
                                     is OpenedCollection.CuratedPlaylist -> Unit
+                                    OpenedCollection.LocalFolder -> Unit
+                                    OpenedCollection.BundledDemo -> Unit
                                 }
                                 isLoadingMoreCollection = false
                             }
@@ -1367,8 +1517,7 @@ fun WindowContainerScope.HomePage() {
                     onSkipQueueItem = { q ->
                         directEngine.deactivate()
                         mediaBridge.skipToQueueItem(q.queueId)
-                        showToast("已切换：${q.title}")
-                        activeTab = TAB_NOW_PLAYING
+                                                activeTab = TAB_NOW_PLAYING
                     }
                 )
 
@@ -1402,21 +1551,21 @@ fun WindowContainerScope.HomePage() {
                     onToggleCinemaDim = { toggleCinemaDimming() },
                     biliAccount = biliAccount,
                     onOpenBiliAccount = {
-                        showBiliDialog = true
-                        if (!biliAccount.isConnected) {
-                            BilibiliAuthManager.startQrLogin(context) {
-                                scope.launch {
-                                    showBiliDialog = false
-                                    showToast("B 站已登录，正在无缝升级当前 MV 画质...")
-                                    selectedMv?.let { selectAndPlayMv(it, qn = 120, preservePosition = true) }
+                        if (SourcePolicy.experimentalEnabled) {
+                            showBiliDialog = true
+                            if (!biliAccount.isConnected) {
+                                BilibiliAuthManager.startQrLogin(context) {
+                                    scope.launch {
+                                        showBiliDialog = false
+                                        selectedMv?.let { selectAndPlayMv(it, qn = 120, preservePosition = true) }
+                                    }
                                 }
                             }
                         }
                     },
                     onSelectQuality = { qn ->
                         selectedMv?.let {
-                            showToast("正在无损切换清晰度...")
-                            selectAndPlayMv(it, qn = qn, preservePosition = true)
+                                                        selectAndPlayMv(it, qn = qn, preservePosition = true)
                         }
                     },
                     onRetryCurrentMv = {
@@ -1441,8 +1590,8 @@ fun WindowContainerScope.HomePage() {
             }
         }
 
-        // Bilibili Account QR Login / VIP Status Modal Overlay
-        if (showBiliDialog) {
+        // Bilibili Account QR Login / VIP Status Modal Overlay (experimental debug only)
+        if (SourcePolicy.experimentalEnabled && showBiliDialog) {
             BilibiliLoginOverlay(
                 account = biliAccount,
                 accentColor = accentColor,
@@ -1450,8 +1599,7 @@ fun WindowContainerScope.HomePage() {
                     BilibiliAuthManager.startQrLogin(context) {
                         scope.launch {
                             showBiliDialog = false
-                            showToast("B 站已登录，正在为你解锁 1080P+/4K 画质")
-                            selectedMv?.let { selectAndPlayMv(it, qn = 120, preservePosition = true) }
+                                                        selectedMv?.let { selectAndPlayMv(it, qn = 120, preservePosition = true) }
                         }
                     }
                 },
@@ -1484,6 +1632,33 @@ fun WindowContainerScope.HomePage() {
             )
         }
 
+        // Spatial Soundstage DSP & Offline Ambient Focus Sanctuary Modal
+        if (showSoundSanctuaryDialog) {
+            SpatialSoundSanctuaryOverlay(
+                soundstageMode = directState.soundstageMode,
+                isDirectAudioActive = isDirectMode,
+                isCinemaDimmed = isCinemaDimmed,
+                ambientState = ambientState,
+                accentColor = accentColor,
+                onSelectSoundstage = { mode ->
+                    directEngine.setSoundstageMode(mode)
+                },
+                onSelectAmbientScene = { scene ->
+                    AmbientSoundscapeEngine.selectScene(scene)
+                },
+                onAmbientVolumeChange = { vol ->
+                    AmbientSoundscapeEngine.setVolume(vol)
+                },
+                onToggleCinemaDim = {
+                    toggleCinemaDimming()
+                },
+                onStartFocusCompanion = {
+                    enterSpaceCompanionMode(withRainAmbience = true)
+                },
+                onDismiss = { showSoundSanctuaryDialog = false }
+            )
+        }
+
         // Subtle floating status toast
         AnimatedVisibility(
             visible = toastText.isNotBlank(),
@@ -1497,7 +1672,6 @@ fun WindowContainerScope.HomePage() {
                 modifier = Modifier
                     .clip(RoundedCornerShape(100.dp))
                     .background(Color(0xD80D1220))
-                    .border(1.dp, Color.White.copy(alpha = 0.24f), RoundedCornerShape(100.dp))
                     .padding(horizontal = 18.dp, vertical = 9.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1531,6 +1705,7 @@ private fun NowPlayingScreen(
     activeDurationMs: Long,
     activeIsPlaying: Boolean,
     isInteractive: Boolean,
+    suppressZDepth: Boolean = false,
     activeTrackKey: String,
     isTrackLiked: Boolean,
     canToggleLike: Boolean,
@@ -1543,9 +1718,12 @@ private fun NowPlayingScreen(
     onToggleBilingual: () -> Unit,
     isFloatingLyricsOpen: Boolean,
     onToggleFloatingLyrics: () -> Unit,
-    isCinemaDimmed: Boolean,
-    onToggleCinemaDim: () -> Unit,
-    livePositionMs: Long,
+    soundstageMode: SpatialSoundstageMode,
+    ambientState: AmbientSoundscapeState,
+    onOpenSoundSanctuary: () -> Unit,
+    onEnterCompanionMode: () -> Unit,
+    isLoadingQuickStart: Boolean,
+    positionProvider: () -> Long,
     isDraggingSeek: Boolean,
     dragSeekFraction: Float,
     onSeekDrag: (Float) -> Unit,
@@ -1567,9 +1745,7 @@ private fun NowPlayingScreen(
     onWatchMv: () -> Unit,
     onOpenSearch: () -> Unit,
     onSwitchBackToSpotify: () -> Unit,
-    onGrantPermission: () -> Unit,
     onCycleSource: () -> Unit,
-    onEnterMiniMode: () -> Unit,
     onToggleShuffle: () -> Unit,
     onToggleRepeat: () -> Unit,
     onStartRadio: () -> Unit,
@@ -1577,6 +1753,16 @@ private fun NowPlayingScreen(
 ) {
     val isDirect = directState.isActive
     val queueCount = if (isDirect) directState.queue.size else mediaState.queue.size
+    val isIdleWithQuickStart = isIdleNowPlaying && quickStartTracks.isNotEmpty()
+    val hasNonChineseLyrics = remember(lyricsPayload?.trackKey, lyricsPayload?.lines?.size) {
+        val sample = lyricsPayload?.lines?.take(10)?.joinToString("") { it.text }.orEmpty()
+        if (sample.isBlank()) false
+        else {
+            val hasKanaOrHangul = sample.any { it.code in 0x3040..0x30FF || it.code in 0xAC00..0xD7AF }
+            val cjkCount = sample.count { it.code in 0x4E00..0x9FFF }
+            hasKanaOrHangul || (cjkCount.toFloat() / sample.length.toFloat()) <= 0.35f
+        }
+    }
 
     Row(
         modifier = Modifier
@@ -1593,453 +1779,109 @@ private fun NowPlayingScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    modifier = Modifier
-                        .widthIn(max = 200.dp)
-                        .clip(RoundedCornerShape(100.dp))
-                        .auraHover()
-                        .background(Color.White.copy(alpha = 0.10f))
-                        .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(100.dp))
-                        .clickable {
-                            when {
-                                !mediaState.hasListenerPermission && !isDirect -> onGrantPermission()
-                                isDirect -> onSwitchBackToSpotify()
-                                else -> onCycleSource()
-                            }
-                        }
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(7.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(7.dp)
-                            .clip(CircleShape)
-                            .background(
-                                when {
-                                    directState.isLoading -> Color(0xFFFBBF24)
-                                    activeIsPlaying -> Color(0xFF34D399)
-                                    !mediaState.hasListenerPermission -> Color(0xFF60A5FA)
-                                    else -> Color.White.copy(alpha = 0.45f)
-                                }
-                            )
-                    )
-                    Text(
-                        text = when {
-                            isDirect && directState.isLoading -> "加载高清音轨..."
-                            isDirect -> "Aura 直连 · 切回系统"
-                            !mediaState.hasListenerPermission -> "空间试听 · 授权同步"
-                            mediaState.hasActiveSession && !isIdleNowPlaying -> "${mediaState.sourceName} · 空间音频"
-                            spotifyAccount.isConnected -> "${spotifyAccount.profile?.displayName ?: "Spotify"} · 轻点即唱"
-                            else -> "Aura 空间音频"
-                        },
-                        color = Color.White.copy(alpha = 0.92f),
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+            NowPlayingLeftHeader(
+                isDirect = isDirect,
+                isDirectLoading = directState.isLoading,
+                directStatusLabel = directState.statusLabel,
+                activeIsPlaying = activeIsPlaying,
+                hasListenerPermission = mediaState.hasListenerPermission,
+                hasActiveSession = mediaState.hasActiveSession,
+                isIdleNowPlaying = isIdleNowPlaying,
+                sourceName = mediaState.sourceName,
+                spotifyDisplayName = spotifyAccount.profile?.displayName,
+                motionCoverEnabled = motionCoverEnabled,
+                isLoadingCanvas = isLoadingCanvas,
+                hasCanvasStream = canvasStream != null,
+                accentColor = accentColor,
+                onSwitchBackToSpotify = onSwitchBackToSpotify,
+                onCycleSource = onCycleSource,
+                onToggleMotionCover = onToggleMotionCover,
+                onEnterCompanionMode = onEnterCompanionMode
+            )
 
-                Spacer(Modifier.weight(1f))
-
-                // Dynamic Canvas Cover + Cinema Dimming + Vision Pro Mini Cover Mode pills
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(100.dp))
-                            .auraHover()
-                            .background(
-                                if (motionCoverEnabled) accentColor.copy(alpha = 0.28f)
-                                else Color.White.copy(alpha = 0.09f)
-                            )
-                            .border(
-                                1.dp,
-                                if (motionCoverEnabled) accentColor.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.16f),
-                                RoundedCornerShape(100.dp)
-                            )
-                            .clickable(onClick = onToggleMotionCover)
-                            .padding(horizontal = 9.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        AuraIcon(
-                            AuraIconKind.Motion,
-                            tint = if (motionCoverEnabled) Color.White else Color.White.copy(alpha = 0.72f),
-                            size = 13.dp
-                        )
-                        Text(
-                            text = when {
-                                !motionCoverEnabled -> "动态"
-                                isLoadingCanvas -> "匹配中"
-                                canvasStream != null -> "MV动态"
-                                else -> "光影"
-                            },
-                            color = if (motionCoverEnabled) Color.White else Color.White.copy(alpha = 0.78f),
-                            fontSize = 12.sp,
-                            maxLines = 1
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(100.dp))
-                            .auraHover()
-                            .background(
-                                if (isCinemaDimmed) accentColor.copy(alpha = 0.30f)
-                                else Color.White.copy(alpha = 0.09f)
-                            )
-                            .border(
-                                1.dp,
-                                if (isCinemaDimmed) accentColor.copy(alpha = 0.70f) else Color.White.copy(alpha = 0.16f),
-                                RoundedCornerShape(100.dp)
-                            )
-                            .clickable(onClick = onToggleCinemaDim)
-                            .padding(horizontal = 9.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        AuraIcon(
-                            AuraIconKind.MoonDim,
-                            tint = if (isCinemaDimmed) Color.White else Color.White.copy(alpha = 0.78f),
-                            size = 13.dp
-                        )
-                        Text(
-                            text = if (isCinemaDimmed) "已压暗" else "暗场",
-                            color = if (isCinemaDimmed) Color.White else Color.White.copy(alpha = 0.86f),
-                            fontSize = 12.sp,
-                            maxLines = 1
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(100.dp))
-                            .auraHover()
-                            .background(Color.White.copy(alpha = 0.10f))
-                            .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(100.dp))
-                            .clickable(onClick = onEnterMiniMode)
-                            .padding(horizontal = 9.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        AuraIcon(AuraIconKind.MiniWindow, tint = Color.White.copy(alpha = 0.88f), size = 13.dp)
-                        Text("小窗", color = Color.White.copy(alpha = 0.90f), fontSize = 12.sp, maxLines = 1)
-                    }
-                }
-            }
-
-            // Pure 3D floating artwork (Static HD or Looping Motion Canvas!)
             SpatialAlbumStage(
                 trackKey = activeTrackKey,
                 artwork = displayArtwork,
                 palette = mediaState.palette,
                 isPlaying = activeIsPlaying,
                 isInteractive = isInteractive,
+                suppressZDepth = suppressZDepth,
                 motionEnabled = motionCoverEnabled,
                 motionStream = canvasStream,
                 size = 276.dp,
                 onTogglePlay = onTogglePlay
             )
 
-            // Track Info + Heart + VisionOS Tactile Seek + Transport
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 6.dp),
+                modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        val idleLead = quickStartTracks.firstOrNull()
-                        Text(
-                            text = if (isIdleNowPlaying && idleLead != null) idleLead.title else activeTitle.ifBlank { "未在播放" },
-                            color = Color.White,
-                            fontSize = 24.sp,
-                            fontWeight = FontWeight.Normal,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Spacer(Modifier.height(3.dp))
-                        val sub = if (isIdleNowPlaying && idleLead != null) {
-                            "${idleLead.artist}  ·  按播放键立即继续聆听"
-                        } else {
-                            val artistTokens = activeArtist.split(",", "、", "&", "feat.", "ft.")
-                                .map { it.trim() }
-                                .filter { it.length >= 3 }
-                            val albumRedundant = activeAlbum.isBlank() ||
-                                activeArtist.contains(activeAlbum, ignoreCase = true) ||
-                                activeTitle.equals(activeAlbum, ignoreCase = true) ||
-                                artistTokens.any { tok -> activeAlbum.contains(tok, ignoreCase = true) }
-                            if (!albumRedundant && activeArtist.isNotBlank()) {
-                                "$activeArtist  ·  $activeAlbum"
-                            } else {
-                                activeArtist.ifBlank { activeAlbum }
-                            }
-                        }
-                        Text(
-                            text = sub.ifBlank { "在「搜索发现」直接播放歌曲" },
-                            color = Color.White.copy(alpha = 0.68f),
-                            fontSize = 14.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    if (!isDirect && !isIdleNowPlaying) {
-                        Spacer(Modifier.width(12.dp))
-                        val heartScale by animateFloatAsState(
-                            targetValue = if (isTrackLiked) 1.10f else 1.0f,
-                            animationSpec = spring(dampingRatio = 0.48f, stiffness = Spring.StiffnessMedium),
-                            label = "heartPop"
-                        )
-                        GlassCircleButton(
-                            size = 44.dp,
-                            enabled = canToggleLike,
-                            containerColor = if (isTrackLiked) Color(0xFFFF375F).copy(alpha = 0.24f) else Color.White.copy(alpha = 0.10f),
-                            borderColor = if (isTrackLiked) Color(0xFFFF375F).copy(alpha = 0.65f) else Color.White.copy(alpha = 0.18f),
-                            onClick = onToggleLike,
-                            modifier = Modifier.graphicsLayer {
-                                scaleX = heartScale
-                                scaleY = heartScale
-                            }
-                        ) {
-                            AuraIcon(
-                                if (isTrackLiked) AuraIconKind.HeartFilled else AuraIconKind.HeartOutline,
-                                tint = if (isTrackLiked) Color(0xFFFF375F) else Color.White.copy(alpha = 0.88f),
-                                size = 20.dp
-                            )
-                        }
-                    }
-                }
-
-                Spacer(Modifier.height(8.dp))
-
-                val liveFrac = if (activeDurationMs > 0L) {
-                    (livePositionMs.toFloat() / activeDurationMs.toFloat()).coerceIn(0f, 1f)
-                } else 0f
-                val displayFrac = if (isDraggingSeek) dragSeekFraction else liveFrac
-                val displayMs = if (isDraggingSeek) (dragSeekFraction * activeDurationMs).toLong() else livePositionMs
-
-                // Floating live scrub-time bubble while pinching/dragging
-                Box(modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        AnimatedVisibility(
-                            visible = isDraggingSeek,
-                            enter = fadeIn(tween(120)),
-                            exit = fadeOut(tween(160)),
-                            modifier = Modifier.align(Alignment.CenterHorizontally)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .padding(bottom = 4.dp)
-                                    .clip(RoundedCornerShape(100.dp))
-                                    .background(Color.White.copy(alpha = 0.92f))
-                                    .padding(horizontal = 12.dp, vertical = 3.dp)
-                            ) {
-                                Text(
-                                    text = formatDurationMs(displayMs),
-                                    color = Color(0xFF0A0D16),
-                                    fontSize = 12.sp
-                                )
-                            }
-                        }
-
-                        // Generous spatial-pinch hit target + hover-expanding thumb
-                        Slider(
-                            value = displayFrac,
-                            onValueChange = onSeekDrag,
-                            onValueChangeFinished = onSeekFinish,
-                            sliderSpec = SliderDefaults.sliderSpec(
-                                thumbAreaSize = 36.dp,
-                                thumbSize = 14.dp,
-                                thumbPressedSize = 22.dp,
-                                thumbHoverSize = 19.dp,
-                                trackHeight = 7.dp
-                            ),
-                            colors = SliderDefaults.sliderColors(
-                                progressColor = Color.White.copy(alpha = 0.96f),
-                                trackColor = Color.White.copy(alpha = 0.22f),
-                                thumbColor = Color.White
-                            ),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(text = formatDurationMs(displayMs), color = Color.White.copy(alpha = 0.62f), fontSize = 12.sp)
-                    Text(text = formatDurationMs(activeDurationMs), color = Color.White.copy(alpha = 0.62f), fontSize = 12.sp)
-                }
+                val idleLead = quickStartTracks.firstOrNull()
+                NowPlayingTrackMetaAndSeek(
+                    isDirect = isDirect,
+                    isIdleNowPlaying = isIdleNowPlaying,
+                    isLoadingQuickStart = isLoadingQuickStart,
+                    idleLeadTitle = idleLead?.title,
+                    idleLeadArtist = idleLead?.artist,
+                    activeTitle = activeTitle,
+                    activeArtist = activeArtist,
+                    activeAlbum = activeAlbum,
+                    directError = directState.error,
+                    isTrackLiked = isTrackLiked,
+                    canToggleLike = canToggleLike,
+                    onToggleLike = onToggleLike,
+                    activeDurationMs = activeDurationMs,
+                    positionProvider = positionProvider,
+                    isDraggingSeek = isDraggingSeek,
+                    dragSeekFraction = dragSeekFraction,
+                    onSeekDrag = onSeekDrag,
+                    onSeekFinish = onSeekFinish
+                )
 
                 Spacer(Modifier.height(10.dp))
 
-                Row(
-                    modifier = Modifier.offset(z = 16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(26.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    GlassCircleButton(size = 48.dp, enabled = !isIdleNowPlaying, onClick = onPrev) {
-                        AuraIcon(AuraIconKind.Previous, tint = Color.White, size = 21.dp)
-                    }
-                    GlassCircleButton(
-                        size = 62.dp,
-                        containerColor = Color.White.copy(alpha = 0.95f),
-                        borderColor = Color.White,
-                        elevationZ = 16.dp,
-                        onClick = onTogglePlay
-                    ) {
-                        AuraIcon(
-                            if (activeIsPlaying) AuraIconKind.Pause else AuraIconKind.Play,
-                            tint = Color(0xFF0A0D16),
-                            size = 26.dp
-                        )
-                    }
-                    GlassCircleButton(size = 48.dp, enabled = !isIdleNowPlaying, onClick = onNext) {
-                        AuraIcon(AuraIconKind.Next, tint = Color.White, size = 21.dp)
-                    }
-                }
+                NowPlayingTransportControls(
+                    isIdleNowPlaying = isIdleNowPlaying,
+                    isLoadingPlay = (isIdleNowPlaying && isLoadingQuickStart) || (isDirect && directState.isLoading),
+                    activeIsPlaying = activeIsPlaying,
+                    onPrev = onPrev,
+                    onTogglePlay = onTogglePlay,
+                    onNext = onNext
+                )
             }
         }
 
-        // RIGHT COLUMN: Luminous Glass Bilingual Lyrics & Live HD Queue Panel
+        // RIGHT COLUMN: Luminous Borderless Glass Lyrics & Live Queue Panel (24dp concentric corner)
         Column(
             modifier = Modifier
                 .weight(0.55f)
                 .fillMaxHeight()
-                .clip(RoundedCornerShape(30.dp))
-                .background(Color.White.copy(alpha = 0.06f))
-                .border(
-                    1.dp,
-                    Brush.verticalGradient(
-                        listOf(Color.White.copy(alpha = 0.22f), Color.White.copy(alpha = 0.06f))
-                    ),
-                    RoundedCornerShape(30.dp)
-                )
+                .clip(RoundedCornerShape(24.dp))
+                .background(Color.White.copy(alpha = 0.05f))
                 .padding(horizontal = 24.dp, vertical = 20.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(100.dp))
-                        .background(Color.Black.copy(alpha = 0.28f))
-                        .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(100.dp))
-                        .padding(4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    SegmentedGlassChip(
-                        label = if (isIdleNowPlaying && quickStartTracks.isNotEmpty()) "继续聆听" else "动态歌词",
-                        icon = if (isIdleNowPlaying && quickStartTracks.isNotEmpty()) AuraIconKind.Sparkles else AuraIconKind.Lyrics,
-                        selected = rightPanel == 0,
-                        onClick = { onSelectRightPanel(0) }
-                    )
-                    SegmentedGlassChip(
-                        label = if (queueCount > 0) "播放队列 ($queueCount)" else "播放队列",
-                        icon = AuraIconKind.Queue,
-                        selected = rightPanel == 1,
-                        onClick = { onSelectRightPanel(1) }
-                    )
-                }
-
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    if (rightPanel == 0 && !(isIdleNowPlaying && quickStartTracks.isNotEmpty())) {
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(100.dp))
-                                .auraHover()
-                                .background(
-                                    if (bilingualEnabled) accentColor.copy(alpha = 0.28f)
-                                    else Color.White.copy(alpha = 0.09f)
-                                )
-                                .border(
-                                    1.dp,
-                                    if (bilingualEnabled) accentColor.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.18f),
-                                    RoundedCornerShape(100.dp)
-                                )
-                                .clickable(onClick = onToggleBilingual)
-                                .padding(horizontal = 11.dp, vertical = 7.dp)
-                        ) {
-                            Text(
-                                text = "译",
-                                color = if (bilingualEnabled) Color.White else Color.White.copy(alpha = 0.66f),
-                                fontSize = 13.sp
-                            )
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(100.dp))
-                            .auraHover()
-                            .background(
-                                if (isFloatingLyricsOpen) accentColor.copy(alpha = 0.30f)
-                                else Color.White.copy(alpha = 0.09f)
-                            )
-                            .border(
-                                1.dp,
-                                if (isFloatingLyricsOpen) accentColor.copy(alpha = 0.70f) else Color.White.copy(alpha = 0.18f),
-                                RoundedCornerShape(100.dp)
-                            )
-                            .clickable(onClick = onToggleFloatingLyrics)
-                            .padding(horizontal = 12.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                    ) {
-                        AuraIcon(
-                            AuraIconKind.DetachLyrics,
-                            tint = if (isFloatingLyricsOpen) Color.White else accentColor,
-                            size = 14.dp
-                        )
-                        Text(
-                            text = if (isFloatingLyricsOpen) "已拆出" else "浮词",
-                            color = Color.White,
-                            fontSize = 13.sp
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(100.dp))
-                            .auraHover()
-                            .background(Color.White.copy(alpha = 0.11f))
-                            .border(1.dp, Color.White.copy(alpha = 0.20f), RoundedCornerShape(100.dp))
-                            .clickable(onClick = onWatchMv)
-                            .padding(horizontal = 14.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        AuraIcon(AuraIconKind.Video, tint = accentColor, size = 15.dp)
-                        Text("看 MV", color = Color.White, fontSize = 13.sp)
-                    }
-                }
-            }
+            NowPlayingRightHeader(
+                isDirect = isDirect,
+                isIdleWithQuickStart = isIdleWithQuickStart,
+                rightPanel = rightPanel,
+                queueCount = queueCount,
+                showTranslateToggle = hasNonChineseLyrics,
+                bilingualEnabled = bilingualEnabled,
+                soundstageMode = soundstageMode,
+                ambientState = ambientState,
+                isFloatingLyricsOpen = isFloatingLyricsOpen,
+                accentColor = accentColor,
+                onSelectRightPanel = onSelectRightPanel,
+                onToggleBilingual = onToggleBilingual,
+                onOpenSoundSanctuary = onOpenSoundSanctuary,
+                onToggleFloatingLyrics = onToggleFloatingLyrics
+            )
 
             Spacer(Modifier.height(14.dp))
 
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                val panel = rightPanel
-                if (panel == 0) {
-                    if (isIdleNowPlaying && quickStartTracks.isNotEmpty()) {
+                if (rightPanel == 0) {
+                    if (isIdleWithQuickStart) {
                         QuickStartStagePanel(
                             spotifyAccount = spotifyAccount,
                             tracks = quickStartTracks,
@@ -2053,8 +1895,9 @@ private fun NowPlayingScreen(
                             payload = lyricsPayload,
                             bilingualEnabled = bilingualEnabled,
                             isLoading = isLoadingLyrics,
-                            positionMs = livePositionMs,
+                            positionMs = positionProvider(),
                             isPlaying = activeIsPlaying,
+                            suppressZDepth = suppressZDepth,
                             trackTitle = activeTitle,
                             trackArtist = activeArtist,
                             accentColor = accentColor,
@@ -2080,100 +1923,18 @@ private fun NowPlayingScreen(
                 }
             }
 
-            // Compact inline spatial control strip (replaces bottom Dock so it NEVER collides with play button!)
             Spacer(Modifier.height(10.dp))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(100.dp))
-                    .background(Color.Black.copy(alpha = 0.22f))
-                    .border(1.dp, Color.White.copy(alpha = 0.11f), RoundedCornerShape(100.dp))
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                if (!isDirect) {
-                    GlassCircleButton(
-                        size = 34.dp,
-                        enabled = !isIdleNowPlaying && mediaState.shuffleAction != null,
-                        containerColor = if (mediaState.isShuffleActive) accentColor.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.08f),
-                        borderColor = if (mediaState.isShuffleActive) accentColor.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.14f),
-                        onClick = onToggleShuffle
-                    ) {
-                        AuraIcon(
-                            AuraIconKind.Shuffle,
-                            tint = if (mediaState.isShuffleActive) accentColor else Color.White.copy(alpha = 0.85f),
-                            size = 15.dp
-                        )
-                    }
-                    val repeatActive = mediaState.repeatMode > 0
-                    GlassCircleButton(
-                        size = 34.dp,
-                        enabled = !isIdleNowPlaying && mediaState.repeatAction != null,
-                        containerColor = if (repeatActive) accentColor.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.08f),
-                        borderColor = if (repeatActive) accentColor.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.14f),
-                        onClick = onToggleRepeat
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            AuraIcon(
-                                AuraIconKind.Repeat,
-                                tint = if (repeatActive) accentColor else Color.White.copy(alpha = 0.85f),
-                                size = 15.dp
-                            )
-                            if (mediaState.repeatMode == 2) {
-                                Text(
-                                    text = "1",
-                                    color = accentColor,
-                                    fontSize = 8.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        }
-                    }
-                    GlassCircleButton(
-                        size = 34.dp,
-                        enabled = !isIdleNowPlaying && mediaState.radioAction != null,
-                        onClick = onStartRadio
-                    ) {
-                        AuraIcon(AuraIconKind.Radio, tint = Color.White.copy(alpha = 0.85f), size = 15.dp)
-                    }
-                    Box(Modifier.width(1.dp).height(18.dp).background(Color.White.copy(alpha = 0.14f)))
-                }
 
-                AuraIcon(AuraIconKind.Volume, tint = Color.White.copy(alpha = 0.74f), size = 16.dp)
-                Slider(
-                    value = mediaState.volumeFraction,
-                    onValueChange = onSetVolume,
-                    sliderSpec = SliderDefaults.sliderSpec(
-                        thumbAreaSize = 28.dp,
-                        thumbSize = 12.dp,
-                        thumbPressedSize = 17.dp,
-                        thumbHoverSize = 15.dp,
-                        trackHeight = 5.dp
-                    ),
-                    colors = SliderDefaults.sliderColors(
-                        progressColor = Color.White.copy(alpha = 0.92f),
-                        trackColor = Color.White.copy(alpha = 0.22f),
-                        thumbColor = Color.White
-                    ),
-                    modifier = Modifier.weight(1f)
-                )
-
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(100.dp))
-                        .auraHover()
-                        .background(Color.White.copy(alpha = 0.11f))
-                        .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(100.dp))
-                        .clickable(onClick = onOpenSearch)
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                ) {
-                    AuraIcon(AuraIconKind.Search, tint = Color.White, size = 13.dp)
-                    Text("点歌", color = Color.White, fontSize = 12.sp)
-                }
-            }
+            NowPlayingControlStrip(
+                isDirect = isDirect,
+                isIdleNowPlaying = isIdleNowPlaying,
+                mediaState = mediaState,
+                accentColor = accentColor,
+                onToggleShuffle = onToggleShuffle,
+                onToggleRepeat = onToggleRepeat,
+                onStartRadio = onStartRadio,
+                onSetVolume = onSetVolume
+            )
         }
     }
 }
@@ -2195,7 +1956,7 @@ private fun QuickStartStagePanel(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(20.dp))
+                    .clip(RoundedCornerShape(24.dp))
                     .auraHover()
                     .background(
                         Brush.horizontalGradient(
@@ -2206,7 +1967,6 @@ private fun QuickStartStagePanel(
                             )
                         )
                     )
-                    .border(1.dp, Color.White.copy(alpha = 0.28f), RoundedCornerShape(20.dp))
                     .clickable(onClick = onPlayLiked)
                     .padding(horizontal = 18.dp, vertical = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -2222,11 +1982,11 @@ private fun QuickStartStagePanel(
                     AuraIcon(AuraIconKind.HeartFilled, tint = Color.White, size = 20.dp)
                 }
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("继续播放 · 我喜欢的音乐", color = Color.White, fontSize = 16.sp)
+                    Text("继续播放 · 我喜欢的音乐", color = Color.White, fontSize = 17.sp)
                     Text(
-                        text = "${spotifyAccount.likedTotal.coerceAtLeast(spotifyAccount.likedSongs.size)} 首红心收藏 · 后台无损秒开",
-                        color = Color.White.copy(alpha = 0.82f),
-                        fontSize = 12.sp
+                        text = "${spotifyAccount.likedTotal.coerceAtLeast(spotifyAccount.likedSongs.size)} 首红心收藏",
+                        color = Color.White.copy(alpha = 0.72f),
+                        fontSize = 13.sp
                     )
                 }
                 Box(
@@ -2249,12 +2009,12 @@ private fun QuickStartStagePanel(
             Text(
                 text = if (spotifyAccount.isConnected) "最近听过 · 点封面开唱" else "精选推荐 · 轻点即听",
                 color = Color.White.copy(alpha = 0.88f),
-                fontSize = 15.sp
+                fontSize = 13.sp
             )
             Text(
                 text = "搜索更多",
                 color = accentColor,
-                fontSize = 12.sp,
+                fontSize = 11.sp,
                 modifier = Modifier
                     .clip(RoundedCornerShape(100.dp))
                     .auraHover()
@@ -2278,7 +2038,6 @@ private fun QuickStartStagePanel(
                         .clip(RoundedCornerShape(16.dp))
                         .auraHover()
                         .background(Color.White.copy(alpha = 0.08f))
-                        .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(16.dp))
                         .clickable { onPlayTrack(track, tracks) }
                         .padding(10.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -2303,6 +2062,7 @@ private fun SyncedLyricsView(
     isLoading: Boolean,
     positionMs: Long,
     isPlaying: Boolean,
+    suppressZDepth: Boolean = false,
     trackTitle: String,
     trackArtist: String,
     accentColor: Color,
@@ -2314,7 +2074,7 @@ private fun SyncedLyricsView(
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 LiveAudioWaveBars(isPlaying = true, color = accentColor, barCount = 5, height = 24.dp)
                 Spacer(Modifier.height(12.dp))
-                Text("正在匹配时间轴歌词...", color = Color.White.copy(alpha = 0.72f), fontSize = 14.sp)
+                Text("正在匹配时间轴歌词...", color = Color.White.copy(alpha = 0.72f), fontSize = 13.sp)
             }
         }
         return
@@ -2348,7 +2108,7 @@ private fun SyncedLyricsView(
                     Text(
                         text = emptySub,
                         color = Color.White.copy(alpha = 0.58f),
-                        fontSize = 14.sp,
+                        fontSize = 13.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -2358,15 +2118,14 @@ private fun SyncedLyricsView(
                     modifier = Modifier
                         .clip(RoundedCornerShape(100.dp))
                         .auraHover()
-                        .background(Color.White.copy(alpha = 0.13f))
-                        .border(1.dp, Color.White.copy(alpha = 0.24f), RoundedCornerShape(100.dp))
+                        .background(Color.White.copy(alpha = 0.12f))
                         .clickable(onClick = onWatchMv)
                         .padding(horizontal = 18.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     AuraIcon(AuraIconKind.Video, tint = accentColor, size = 16.dp)
-                    Text("在空间影院观看相关 MV / Live", color = Color.White, fontSize = 13.sp)
+                    Text("观看相关 MV", color = Color.White, fontSize = 13.sp)
                 }
             }
         }
@@ -2443,30 +2202,24 @@ private fun SyncedLyricsView(
             LazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(top = 28.dp, bottom = 120.dp),
-                verticalArrangement = Arrangement.spacedBy(18.dp)
+                contentPadding = PaddingValues(top = 24.dp, bottom = 128.dp),
+                verticalArrangement = Arrangement.spacedBy(24.dp)
             ) {
-                // Apple Music style prelude indicator while waiting for line 1 during intro
+                // Apple Music style quiet breathing dots during intro (no text clutter, fades smoothly without layout jump)
                 if (payload?.isSynced == true && activeIndex == -1) {
                     item(key = "prelude_dots") {
-                        Row(
+                        Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            contentAlignment = Alignment.CenterStart
                         ) {
                             LiveAudioWaveBars(
                                 isPlaying = isPlaying,
-                                color = accentColor,
+                                color = Color.White.copy(alpha = 0.72f),
                                 barCount = 3,
                                 height = 14.dp,
                                 barWidth = 3.5.dp
-                            )
-                            Text(
-                                text = if (isPlaying) "前奏聆听中 · 即将进入首句" else "前奏 · 按播放键继续",
-                                color = Color.White.copy(alpha = 0.72f),
-                                fontSize = 13.sp
                             )
                         }
                     }
@@ -2476,28 +2229,37 @@ private fun SyncedLyricsView(
                     val isCurrent = index == activeIndex
                     val isPreludeNext = payload?.isSynced == true && activeIndex == -1 && index == 0
                     val dist = if (activeIndex >= 0) kotlin.math.abs(index - activeIndex) else index + 1
-                    val isPast = activeIndex >= 0 && index < activeIndex
                     val targetAlpha = when {
-                        payload?.isSynced != true -> 0.88f
-                        isUserBrowsingLyrics -> if (isCurrent) 1.0f else 0.78f
+                        payload?.isSynced != true -> 0.90f
+                        isUserBrowsingLyrics -> if (isCurrent) 1.0f else 0.84f
                         isCurrent -> 1.0f
-                        isPreludeNext -> 0.84f
-                        isPast -> if (dist == 1) 0.42f else 0.24f
-                        dist == 1 -> 0.64f
-                        dist == 2 -> 0.42f
-                        else -> 0.24f
+                        isPreludeNext -> 0.88f
+                        dist == 1 -> 0.48f
+                        dist == 2 -> 0.36f
+                        else -> 0.30f
+                    }
+                    // Apple Music visionOS optical depth-of-field blur: active line razor sharp, distant lines softly defocused
+                    val targetBlur = when {
+                        payload?.isSynced != true || isUserBrowsingLyrics -> 0.dp
+                        isCurrent || isPreludeNext -> 0.dp
+                        dist == 1 -> 1.0.dp
+                        dist == 2 -> 2.0.dp
+                        else -> 3.0.dp
                     }
                     val animAlpha by animateFloatAsState(targetAlpha, tween(340), label = "lrcAlpha")
+                    val animBlur by animateDpAsState(targetBlur, tween(360), label = "lrcBlur")
+                    // Uniform 28sp font size prevents relayout/wrapping jumps on line transitions; scale + alpha + blur + Z drive focus
                     val animScale by animateFloatAsState(
-                        targetValue = if (isCurrent) 1.04f else 0.98f,
+                        targetValue = if (isCurrent) 1.02f else 0.93f,
                         animationSpec = spring(dampingRatio = 0.72f, stiffness = 230f),
                         label = "lrcScale"
                     )
-                    // True stereoscopic Z-axis depth stratification: active singing line physically floats toward your eyes!
+                    // True stereoscopic Z-axis depth stratification (flattened to 0dp whenever a modal is open!)
                     val animZ by animateDpAsState(
                         targetValue = when {
+                            suppressZDepth -> 0.dp
                             isCurrent -> 24.dp
-                            dist == 1 && !isUserBrowsingLyrics -> 8.dp
+                            dist == 1 && !isUserBrowsingLyrics -> 6.dp
                             else -> 0.dp
                         },
                         animationSpec = spring(dampingRatio = 0.74f, stiffness = 210f),
@@ -2510,24 +2272,12 @@ private fun SyncedLyricsView(
                             .offset(z = animZ)
                             .clip(RoundedCornerShape(16.dp))
                             .auraHover()
-                            .background(
-                                if (isCurrent) {
-                                    Brush.horizontalGradient(
-                                        listOf(
-                                            Color.White.copy(alpha = 0.13f),
-                                            accentColor.copy(alpha = 0.09f),
-                                            Color.Transparent
-                                        )
-                                    )
-                                } else {
-                                    Brush.horizontalGradient(listOf(Color.Transparent, Color.Transparent))
-                                }
-                            )
                             .clickable(enabled = payload?.isSynced == true) {
                                 isUserBrowsingLyrics = false
                                 onSeekToMs(line.timeMs)
                             }
-                            .padding(horizontal = 12.dp, vertical = 7.dp)
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                            .then(if (animBlur > 0.1.dp) Modifier.blur(animBlur) else Modifier)
                             .graphicsLayer {
                                 alpha = animAlpha
                                 scaleX = animScale
@@ -2537,18 +2287,18 @@ private fun SyncedLyricsView(
                     ) {
                         Text(
                             text = line.text,
-                            color = if (isCurrent) Color.White else Color.White.copy(alpha = 0.94f),
-                            fontSize = if (isCurrent) 24.sp else 19.sp,
-                            fontWeight = if (isCurrent) FontWeight.Medium else FontWeight.Normal,
-                            lineHeight = if (isCurrent) 32.sp else 26.sp
+                            color = Color.White,
+                            fontSize = 28.sp,
+                            fontWeight = FontWeight.Normal,
+                            lineHeight = 36.sp
                         )
                         if (bilingualEnabled && !line.translation.isNullOrBlank()) {
-                            Spacer(Modifier.height(3.dp))
+                            Spacer(Modifier.height(4.dp))
                             Text(
                                 text = line.translation,
-                                color = if (isCurrent) accentColor.copy(alpha = 0.96f) else Color.White.copy(alpha = 0.78f),
-                                fontSize = if (isCurrent) 15.sp else 13.5.sp,
-                                lineHeight = 20.sp
+                                color = if (isCurrent) Color.White.copy(alpha = 0.78f) else Color.White.copy(alpha = 0.62f),
+                                fontSize = 17.sp,
+                                lineHeight = 24.sp
                             )
                         }
                     }
@@ -2563,14 +2313,13 @@ private fun SyncedLyricsView(
             exit = fadeOut(tween(220)),
             modifier = Modifier
                 .align(Alignment.BottomEnd)
-                .padding(end = 6.dp, bottom = 10.dp)
+                .padding(end = 8.dp, bottom = 8.dp)
         ) {
             Row(
                 modifier = Modifier
                     .clip(RoundedCornerShape(100.dp))
                     .auraHover()
-                    .background(Color(0xE0101626))
-                    .border(1.dp, accentColor.copy(alpha = 0.60f), RoundedCornerShape(100.dp))
+                    .background(Color(0xDD111522))
                     .clickable {
                         isUserBrowsingLyrics = false
                         lyricsScope.launch {
@@ -2578,12 +2327,12 @@ private fun SyncedLyricsView(
                             listState.animateScrollToItem(activeIndex, scrollOffset = offsetPx)
                         }
                     }
-                    .padding(horizontal = 14.dp, vertical = 7.dp),
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                AuraIcon(AuraIconKind.Lyrics, tint = accentColor, size = 13.dp)
-                Text("回到当前句", color = Color.White, fontSize = 12.sp)
+                AuraIcon(AuraIconKind.Lyrics, tint = Color.White, size = 14.dp)
+                Text("回到当前句", color = Color.White, fontSize = 13.sp)
             }
         }
     }
@@ -2610,12 +2359,7 @@ private fun DirectQueueView(
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(16.dp))
                     .auraHover()
-                    .background(if (isAct) accentColor.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.05f))
-                    .border(
-                        1.dp,
-                        if (isAct) accentColor.copy(alpha = 0.58f) else Color.White.copy(alpha = 0.08f),
-                        RoundedCornerShape(16.dp)
-                    )
+                    .background(if (isAct) Color.White.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.05f))
                     .clickable { onSelectIndex(idx) }
                     .padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -2623,12 +2367,12 @@ private fun DirectQueueView(
             ) {
                 Box(modifier = Modifier.width(26.dp), contentAlignment = Alignment.Center) {
                     if (isAct) LiveAudioWaveBars(isPlaying = isPlaying, color = accentColor, barCount = 3, height = 14.dp)
-                    else Text("${idx + 1}", color = Color.White.copy(alpha = 0.48f), fontSize = 12.sp)
+                    else Text("${idx + 1}", color = Color.White.copy(alpha = 0.48f), fontSize = 11.sp)
                 }
                 ArtworkThumb(bitmap = bmp, size = 44.dp, corner = 10.dp)
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(track.title, color = Color.White, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(track.artist, color = Color.White.copy(alpha = 0.60f), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(track.title, color = Color.White, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(track.artist, color = Color.White.copy(alpha = 0.60f), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
@@ -2644,7 +2388,7 @@ private fun UpNextQueueView(
 ) {
     if (queue.isEmpty()) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text("当前音源未提供待播队列，可在「搜索发现」直接点歌", color = Color.White.copy(alpha = 0.60f), fontSize = 14.sp)
+            Text("当前音源未提供待播队列，可在「搜索发现」直接点歌", color = Color.White.copy(alpha = 0.60f), fontSize = 13.sp)
         }
         return
     }
@@ -2661,11 +2405,6 @@ private fun UpNextQueueView(
                     .clip(RoundedCornerShape(16.dp))
                     .auraHover()
                     .background(if (item.isActive) accentColor.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.05f))
-                    .border(
-                        1.dp,
-                        if (item.isActive) accentColor.copy(alpha = 0.58f) else Color.White.copy(alpha = 0.08f),
-                        RoundedCornerShape(16.dp)
-                    )
                     .clickable { onSelectQueueItem(item) }
                     .padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -2673,7 +2412,7 @@ private fun UpNextQueueView(
             ) {
                 Box(modifier = Modifier.width(26.dp), contentAlignment = Alignment.Center) {
                     if (item.isActive) LiveAudioWaveBars(isPlaying = isPlaying, color = accentColor, barCount = 3, height = 14.dp)
-                    else Text("${idx + 1}", color = Color.White.copy(alpha = 0.48f), fontSize = 12.sp)
+                    else Text("${idx + 1}", color = Color.White.copy(alpha = 0.48f), fontSize = 11.sp)
                 }
                 val remoteBmp = if (item.artwork == null && !item.artworkUri.isNullOrBlank()) {
                     rememberRemoteBitmap(item.artworkUri, maxDim = 200)
@@ -2683,12 +2422,12 @@ private fun UpNextQueueView(
                     Text(
                         text = item.title,
                         color = if (item.isActive) Color.White else Color.White.copy(alpha = 0.92f),
-                        fontSize = 15.sp,
+                        fontSize = 13.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                     if (item.subtitle.isNotBlank()) {
-                        Text(item.subtitle, color = Color.White.copy(alpha = 0.60f), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(item.subtitle, color = Color.White.copy(alpha = 0.60f), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
@@ -2746,12 +2485,12 @@ private fun SearchDiscoverScreen(
             horizontalArrangement = Arrangement.spacedBy(20.dp)
         ) {
             Column(modifier = Modifier.width(240.dp)) {
-                Text("搜索与发现", color = Color.White, fontSize = 24.sp)
+                Text("搜索与发现", color = Color.White, fontSize = 20.sp)
                 Spacer(Modifier.height(2.dp))
                 Text(
-                    text = if (isSpotifyConnected) "Spotify 正版直搜 · 后台无损秒切" else "点选即可开唱 · 右侧按钮秒看 MV",
+                    text = if (isSpotifyConnected) "Spotify 个人曲库已连接 · 点选即听" else "搜索全网曲目 · 右侧按钮进入 MV 影院",
                     color = if (isSpotifyConnected) Color(0xFF4ADE80).copy(alpha = 0.90f) else Color.White.copy(alpha = 0.62f),
-                    fontSize = 12.sp
+                    fontSize = 11.sp
                 )
             }
             Box(modifier = Modifier.weight(1f)) {
@@ -2780,7 +2519,7 @@ private fun SearchDiscoverScreen(
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 AuraIcon(AuraIconKind.Search, tint = Color(0xFF0A0D16), size = 16.dp)
-                Text("搜索", color = Color(0xFF0A0D16), fontSize = 14.sp)
+                Text("搜索", color = Color(0xFF0A0D16), fontSize = 13.sp)
             }
         }
 
@@ -2798,11 +2537,6 @@ private fun SearchDiscoverScreen(
                         .clip(RoundedCornerShape(100.dp))
                         .auraHover()
                         .background(if (active) accentColor.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.08f))
-                        .border(
-                            1.dp,
-                            if (active) accentColor.copy(alpha = 0.68f) else Color.White.copy(alpha = 0.15f),
-                            RoundedCornerShape(100.dp)
-                        )
                         .clickable { onSubmitSearch(tag) }
                         .padding(horizontal = 14.dp, vertical = 7.dp)
                 ) {
@@ -2829,7 +2563,7 @@ private fun SearchDiscoverScreen(
                 Text(
                     text = "「$submittedSearch」搜索结果 (${list.size})",
                     color = Color.White.copy(alpha = 0.90f),
-                    fontSize = 15.sp
+                    fontSize = 13.sp
                 )
                 Text(
                     text = "返回精选频道",
@@ -2850,7 +2584,6 @@ private fun SearchDiscoverScreen(
                     modifier = Modifier
                         .clip(RoundedCornerShape(100.dp))
                         .background(Color.Black.copy(alpha = 0.25f))
-                        .border(1.dp, Color.White.copy(alpha = 0.13f), RoundedCornerShape(100.dp))
                         .padding(4.dp),
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
@@ -2886,10 +2619,10 @@ private fun SearchDiscoverScreen(
                     text = when (discoveryChannel) {
                         -1 -> "基于你的 Spotify 听歌历史生成"
                         0 -> "空间高清直连"
-                        else -> "Spotify 官方直驱无损"
+                        else -> "Spotify 播放"
                     },
                     color = if (discoveryChannel == -1) Color(0xFF4ADE80).copy(alpha = 0.85f) else Color.White.copy(alpha = 0.56f),
-                    fontSize = 12.sp
+                    fontSize = 11.sp
                 )
             }
         }
@@ -2901,12 +2634,12 @@ private fun SearchDiscoverScreen(
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     LiveAudioWaveBars(isPlaying = true, color = accentColor, barCount = 5, height = 26.dp)
                     Spacer(Modifier.height(10.dp))
-                    Text(if (isSearching) "正在检索全网曲库..." else "正在加载精选频道...", color = Color.White.copy(alpha = 0.72f), fontSize = 14.sp)
+                    Text(if (isSearching) "正在检索全网曲库..." else "正在加载精选频道...", color = Color.White.copy(alpha = 0.72f), fontSize = 13.sp)
                 }
             }
         } else if (list.isEmpty()) {
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                Text("没找到匹配曲目，换个关键词试试", color = Color.White.copy(alpha = 0.62f), fontSize = 14.sp)
+                Text("没找到匹配曲目，换个关键词试试", color = Color.White.copy(alpha = 0.62f), fontSize = 13.sp)
             }
         } else {
             LazyVerticalGrid(
@@ -2951,14 +2684,9 @@ private fun TrackResultCard(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(18.dp))
+            .clip(RoundedCornerShape(16.dp))
             .auraSpatialCardHover(popScale = 1.028f)
             .background(if (isPlayingNow) accentColor.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.075f))
-            .border(
-                1.dp,
-                if (isPlayingNow) accentColor.copy(alpha = 0.58f) else Color.White.copy(alpha = 0.13f),
-                RoundedCornerShape(18.dp)
-            )
             .clickable(onClick = onPlay)
             .padding(12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -2966,12 +2694,12 @@ private fun TrackResultCard(
     ) {
         ArtworkThumb(bitmap = bmp, size = 56.dp, corner = 12.dp)
         Column(modifier = Modifier.weight(1f)) {
-            Text(track.title, color = Color.White, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(track.title, color = Color.White, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Spacer(Modifier.height(2.dp))
             Text(
                 text = listOf(track.artist, track.album).filter { it.isNotBlank() }.joinToString(" · "),
                 color = Color.White.copy(alpha = 0.64f),
-                fontSize = 12.sp,
+                fontSize = 11.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
@@ -2982,7 +2710,7 @@ private fun TrackResultCard(
             ) {
                 Text(formatDurationMs(track.durationMs), color = Color.White.copy(alpha = 0.45f), fontSize = 11.sp)
                 if (track.source == "Spotify") {
-                    Text("Spotify", color = Color(0xFF4ADE80).copy(alpha = 0.80f), fontSize = 10.sp)
+                    Text("Spotify", color = Color(0xFF4ADE80).copy(alpha = 0.80f), fontSize = 11.sp)
                 }
             }
         }
@@ -3005,6 +2733,16 @@ private fun TrackResultCard(
 private fun LibraryQueueScreen(
     state: NowPlayingState,
     spotifyAccount: SpotifyAccountState,
+    isSpotifyInstalled: Boolean,
+    isQishuiInstalled: Boolean,
+    localMusic: LocalMusicState,
+    onPickLocalFolder: () -> Unit,
+    onRescanLocalFolder: () -> Unit,
+    onOpenLocalFolder: () -> Unit,
+    onOpenBundledDemo: () -> Unit,
+    onOpenQishui: () -> Unit,
+    auraFeaturedTracks: List<CatalogTrack>,
+    onOpenDiscoveryChannel: (Int) -> Unit,
     onConnectSpotify: () -> Unit,
     onRefreshSpotify: () -> Unit,
     onDisconnectSpotify: () -> Unit,
@@ -3079,12 +2817,32 @@ private fun LibraryQueueScreen(
                 val detail = playlistDetails[pl.playlistId]
                 headerTitle = detail?.name ?: pl.title
                 totalExpected = detail?.tracks?.size ?: 0
-                headerSub = "${pl.subtitle}  ·  $totalExpected 首 Spotify 官方正版曲目"
+                headerSub = "${pl.subtitle}  ·  $totalExpected 首精选曲目"
                 coverUrl = detail?.coverUrl
                 isLikedHeader = false
                 tracks = detail?.tracks.orEmpty()
                 isLoadingTracks = detail == null
                 contextUri = "spotify:playlist:${pl.playlistId}"
+            }
+            OpenedCollection.LocalFolder -> {
+                headerTitle = localMusic.folderDisplayName.ifBlank { "本地曲库" }
+                totalExpected = localMusic.localTracks.size
+                headerSub = if (localMusic.isScanning) "正在扫描本地音频..." else "本地文件夹  ·  共 $totalExpected 首 · 支持空间声场"
+                coverUrl = localMusic.localTracks.firstOrNull { it.artworkUrl.isNotBlank() }?.artworkUrl
+                isLikedHeader = false
+                tracks = localMusic.localTracks
+                isLoadingTracks = localMusic.isScanning && tracks.isEmpty()
+                contextUri = null
+            }
+            OpenedCollection.BundledDemo -> {
+                headerTitle = "Aura 精选"
+                totalExpected = localMusic.bundledTracks.size
+                headerSub = "内置授权示范曲库  ·  共 $totalExpected 首 · 全程空间声场"
+                coverUrl = localMusic.bundledTracks.firstOrNull { it.artworkUrl.isNotBlank() }?.artworkUrl
+                isLikedHeader = false
+                tracks = localMusic.bundledTracks
+                isLoadingTracks = false
+                contextUri = null
             }
         }
 
@@ -3104,7 +2862,6 @@ private fun LibraryQueueScreen(
                         .clip(RoundedCornerShape(100.dp))
                         .auraHover()
                         .background(Color.White.copy(alpha = 0.11f))
-                        .border(1.dp, Color.White.copy(alpha = 0.20f), RoundedCornerShape(100.dp))
                         .clickable(onClick = onCloseCollection)
                         .padding(horizontal = 14.dp, vertical = 9.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -3118,11 +2875,10 @@ private fun LibraryQueueScreen(
                     Box(
                         modifier = Modifier
                             .size(54.dp)
-                            .clip(RoundedCornerShape(12.dp))
+                            .clip(RoundedCornerShape(16.dp))
                             .background(
                                 Brush.linearGradient(listOf(Color(0xFF4F46E5), Color(0xFFEC4899)))
-                            )
-                            .border(1.dp, Color.White.copy(alpha = 0.28f), RoundedCornerShape(12.dp)),
+                            ),
                         contentAlignment = Alignment.Center
                     ) {
                         AuraIcon(AuraIconKind.HeartFilled, tint = Color.White, size = 24.dp)
@@ -3132,7 +2888,7 @@ private fun LibraryQueueScreen(
                 }
 
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(headerTitle, color = Color.White, fontSize = 22.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(headerTitle, color = Color.White, fontSize = 20.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(headerSub, color = Color.White.copy(alpha = 0.65f), fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
 
@@ -3154,7 +2910,7 @@ private fun LibraryQueueScreen(
                 ) {
                     AuraIcon(AuraIconKind.Play, tint = Color(0xFF07140D), size = 14.dp)
                     Text(
-                        text = if (spotifyAccount.isConnected) "无损静默开播" else "在 Spotify 播放整单",
+                        text = if (spotifyAccount.isConnected) "立即播放" else "在 Spotify 播放",
                         color = Color(0xFF07140D),
                         fontSize = 13.sp
                     )
@@ -3169,7 +2925,7 @@ private fun LibraryQueueScreen(
                 }
             } else if (tracks.isEmpty()) {
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    Text("这个歌单里暂时没有可播放曲目", color = Color.White.copy(alpha = 0.62f), fontSize = 14.sp)
+                    Text("这个歌单里暂时没有可播放曲目", color = Color.White.copy(alpha = 0.62f), fontSize = 13.sp)
                 }
             } else {
                 LazyVerticalGrid(
@@ -3192,11 +2948,6 @@ private fun LibraryQueueScreen(
                                 .clip(RoundedCornerShape(16.dp))
                                 .auraHover()
                                 .background(if (isNowPlaying) accentColor.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.065f))
-                                .border(
-                                    1.dp,
-                                    if (isNowPlaying) accentColor.copy(alpha = 0.62f) else Color.White.copy(alpha = 0.11f),
-                                    RoundedCornerShape(16.dp)
-                                )
                                 .clickable { onPlayCollectionTrack(t, tracks, contextUri) }
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -3204,8 +2955,8 @@ private fun LibraryQueueScreen(
                         ) {
                             ArtworkThumb(bitmap = thumb, size = 42.dp, corner = 9.dp)
                             Column(modifier = Modifier.weight(1f)) {
-                                Text(t.title, color = Color.White, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text(t.artist, color = Color.White.copy(alpha = 0.60f), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(t.title, color = Color.White, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(t.artist, color = Color.White.copy(alpha = 0.60f), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                             Text(formatDurationMs(t.durationMs), color = Color.White.copy(alpha = 0.45f), fontSize = 11.sp)
                             if (spotifyAccount.isConnected && !t.spotifyUri.isNullOrBlank()) {
@@ -3232,7 +2983,6 @@ private fun LibraryQueueScreen(
                                         .clip(RoundedCornerShape(100.dp))
                                         .auraHover()
                                         .background(Color.White.copy(alpha = 0.12f))
-                                        .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(100.dp))
                                         .clickable(enabled = !isLoadingMoreCollection) {
                                             onLoadMoreCollection(openedCollection)
                                         }
@@ -3260,20 +3010,305 @@ private fun LibraryQueueScreen(
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 32.dp, vertical = 22.dp),
-        verticalArrangement = Arrangement.spacedBy(22.dp),
-        contentPadding = PaddingValues(bottom = 88.dp)
+            .padding(horizontal = 32.dp),
+        verticalArrangement = Arrangement.spacedBy(24.dp),
+        contentPadding = PaddingValues(top = 24.dp, bottom = 96.dp)
     ) {
-        // 1. Personal Spotify Account Connection Banner
+        // 1. Personal Spotify Account Banner (only surfaced when Spotify is installed or already connected)
+        if (isSpotifyInstalled || spotifyAccount.isConnected) {
+            item {
+                SpotifyAccountBanner(
+                    account = spotifyAccount,
+                    accentColor = accentColor,
+                    onConnect = onConnectSpotify,
+                    onRefresh = onRefreshSpotify,
+                    onDisconnect = onDisconnectSpotify,
+                    onOpenByok = onOpenSpotifyByok
+                )
+            }
+        } else {
+            // Native Mainland-friendly Aura Featured Library Hero (zero Spotify/BYOK friction for judges!)
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("空间发现", color = Color.White, fontSize = 20.sp)
+                            Text("精选频道 · 支持连接 Spotify 或本地曲库", color = Color.White.copy(alpha = 0.56f), fontSize = 13.sp)
+                        }
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(100.dp))
+                                .auraHover()
+                                .background(Color.White.copy(alpha = 0.10f))
+                                .clickable(onClick = onConnectSpotify)
+                                .padding(horizontal = 14.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            AuraIcon(AuraIconKind.User, tint = Color.White.copy(alpha = 0.85f), size = 14.dp)
+                            Text("连接 Spotify", color = Color.White, fontSize = 13.sp)
+                        }
+                    }
+
+                    val channelCards = listOf(
+                        Triple(0, "华语精选", "周杰伦 · 陈奕迅 · 林俊杰"),
+                        Triple(1, "欧美热单", "The Weeknd · Taylor Swift"),
+                        Triple(2, "日系 ACG", "YOASOBI · 米津玄师 · Radwimps"),
+                        Triple(3, "游戏与电影原声", "Hans Zimmer · 久石让 · 塞尔达")
+                    )
+                    val gradients = listOf(
+                        0xFF4F46E5L to 0xFF7C3AEDL,
+                        0xFF0EA5E9L to 0xFF2563EBL,
+                        0xFFEC4899L to 0xFF8B5CF6L,
+                        0xFF0F766EL to 0xFF14B8A6L
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        channelCards.forEachIndexed { idx, (chIdx, chTitle, chSub) ->
+                            val (c1, c2) = gradients[idx]
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(112.dp)
+                                    .clip(RoundedCornerShape(24.dp))
+                                    .auraSpatialCardHover(popScale = 1.035f)
+                                    .background(
+                                        Brush.linearGradient(
+                                            listOf(Color(c1).copy(alpha = 0.62f), Color(c2).copy(alpha = 0.46f))
+                                        )
+                                    )
+                                    .clickable { onOpenDiscoveryChannel(chIdx) }
+                                    .padding(16.dp)
+                            ) {
+                                Column(
+                                    modifier = Modifier.align(Alignment.BottomStart),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Text(chTitle, color = Color.White, fontSize = 17.sp, maxLines = 1)
+                                    Text(chSub, color = Color.White.copy(alpha = 0.72f), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (auraFeaturedTracks.isNotEmpty()) {
+                item {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("精选推荐 · 点选即播", color = Color.White, fontSize = 17.sp)
+                        val rows = auraFeaturedTracks.take(8).chunked(2)
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            rows.forEach { pair ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    pair.forEach { track ->
+                                        val art = rememberRemoteBitmap(track.artworkUrl, maxDim = 200)
+                                        Row(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .clip(RoundedCornerShape(16.dp))
+                                                .auraHover()
+                                                .background(Color.White.copy(alpha = 0.065f))
+                                                .clickable { onPlayCollectionTrack(track, auraFeaturedTracks, null) }
+                                                .padding(10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                        ) {
+                                            ArtworkThumb(bitmap = art, size = 46.dp, corner = 11.dp)
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(track.title, color = Color.White, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                Text(track.artist, color = Color.White.copy(alpha = 0.62f), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            }
+                                        }
+                                    }
+                                    if (pair.size == 1) Spacer(Modifier.weight(1f))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1.5 Pluggable Source Cards: Local SAF Music Folder + Qishui Music (汽水音乐)
         item {
-            SpotifyAccountBanner(
-                account = spotifyAccount,
-                accentColor = accentColor,
-                onConnect = onConnectSpotify,
-                onRefresh = onRefreshSpotify,
-                onDisconnect = onDisconnectSpotify,
-                onOpenByok = onOpenSpotifyByok
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                // Local Folder Card (SAF ACTION_OPEN_DOCUMENT_TREE — zero storage permission popup!)
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(24.dp))
+                        .auraHover()
+                        .background(Color.White.copy(alpha = 0.08f))
+                        .clickable {
+                            if (localMusic.localTracks.isNotEmpty()) onOpenLocalFolder()
+                            else onPickLocalFolder()
+                        }
+                        .padding(horizontal = 20.dp, vertical = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.12f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        AuraIcon(AuraIconKind.Library, tint = Color.White, size = 20.dp)
+                    }
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text("本地曲库", color = Color.White, fontSize = 17.sp, maxLines = 1)
+                        Text(
+                            text = when {
+                                localMusic.isScanning -> "正在扫描音频文件..."
+                                localMusic.localTracks.isNotEmpty() -> "${localMusic.folderDisplayName.ifBlank { "已选目录" }} · ${localMusic.localTracks.size} 首"
+                                !localMusic.lastError.isNullOrBlank() -> localMusic.lastError
+                                localMusic.folderTreeUri != null -> "${localMusic.folderDisplayName.ifBlank { "已选目录" }} · 暂无音频"
+                                else -> "导入设备本地音乐，完整支持空间声场"
+                            },
+                            color = Color.White.copy(alpha = 0.60f),
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (localMusic.folderTreeUri != null) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(100.dp))
+                                .auraHover()
+                                .background(Color.White.copy(alpha = 0.10f))
+                                .clickable(enabled = !localMusic.isScanning, onClick = onRescanLocalFolder)
+                                .padding(horizontal = 12.dp, vertical = 8.dp)
+                        ) {
+                            Text("重新扫描", color = Color.White.copy(alpha = 0.88f), fontSize = 11.sp)
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(100.dp))
+                            .auraHover()
+                            .background(Color.White.copy(alpha = 0.16f))
+                            .clickable(onClick = onPickLocalFolder)
+                            .padding(horizontal = 14.dp, vertical = 8.dp)
+                    ) {
+                        Text(
+                            text = if (localMusic.folderTreeUri != null) "换目录" else "选择文件夹",
+                            color = Color.White,
+                            fontSize = 11.sp
+                        )
+                    }
+                }
+
+                // Qishui Music (汽水音乐 com.luna.music) Spatial Control Card —
+                // only surface when Spotify is not installed/connected so Spotify users get a clean focused Library
+                if (!isSpotifyInstalled && !spotifyAccount.isConnected) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(24.dp))
+                            .then(if (isQishuiInstalled) Modifier.auraHover().clickable(onClick = onOpenQishui) else Modifier)
+                            .background(Color.White.copy(alpha = if (isQishuiInstalled) 0.08f else 0.04f))
+                            .padding(horizontal = 20.dp, vertical = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFF06B6D4).copy(alpha = if (isQishuiInstalled) 0.24f else 0.10f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            AuraIcon(
+                                AuraIconKind.MusicNote,
+                                tint = if (isQishuiInstalled) Color(0xFF67E8F9) else Color.White.copy(alpha = 0.36f),
+                                size = 20.dp
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text(
+                                text = "汽水音乐",
+                                color = Color.White.copy(alpha = if (isQishuiInstalled) 1f else 0.48f),
+                                fontSize = 17.sp,
+                                maxLines = 1
+                            )
+                            Text(
+                                text = if (isQishuiInstalled) "空间前台接管封面、歌词与播控" else "在设备安装汽水音乐后可空间接管",
+                                color = Color.White.copy(alpha = if (isQishuiInstalled) 0.60f else 0.36f),
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(100.dp))
+                                .background(Color.White.copy(alpha = if (isQishuiInstalled) 0.16f else 0.06f))
+                                .padding(horizontal = 14.dp, vertical = 8.dp)
+                        ) {
+                            Text(
+                                text = if (isQishuiInstalled) "打开并接管" else "未安装",
+                                color = Color.White.copy(alpha = if (isQishuiInstalled) 1f else 0.42f),
+                                fontSize = 11.sp
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1.6 Bundled Licensed Demo Collection Card (when bundled demo tracks are present in assets/demo_music/)
+        if (localMusic.bundledTracks.isNotEmpty()) {
+            item {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(24.dp))
+                        .auraHover()
+                        .background(
+                            Brush.horizontalGradient(
+                                listOf(accentColor.copy(alpha = 0.22f), Color.White.copy(alpha = 0.08f))
+                            )
+                        )
+                        .clickable(onClick = onOpenBundledDemo)
+                        .padding(horizontal = 20.dp, vertical = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.16f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        AuraIcon(AuraIconKind.Soundstage, tint = Color.White, size = 20.dp)
+                    }
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text("Aura 精选", color = Color.White, fontSize = 17.sp)
+                        Text(
+                            text = "${localMusic.bundledTracks.size} 首内置授权曲目 · 全程体验空间声场",
+                            color = Color.White.copy(alpha = 0.68f),
+                            fontSize = 11.sp
+                        )
+                    }
+                    Text("查看全部", color = Color.White.copy(alpha = 0.88f), fontSize = 13.sp)
+                }
+            }
         }
 
         // 2. When connected: Liked Songs Hero Card + Recently Played Horizontal Strip
@@ -3300,7 +3335,6 @@ private fun LibraryQueueScreen(
                                     )
                                 )
                             )
-                            .border(1.dp, Color.White.copy(alpha = 0.30f), RoundedCornerShape(24.dp))
                             .clickable(onClick = onOpenLikedSongs)
                             .padding(18.dp)
                     ) {
@@ -3335,7 +3369,7 @@ private fun LibraryQueueScreen(
                                 else if (spotifyAccount.isLoadingLibrary) "正在同步红心曲库..."
                                 else "点击浏览红心收藏",
                                 color = Color.White.copy(alpha = 0.86f),
-                                fontSize = 12.sp
+                                fontSize = 11.sp
                             )
                         }
                     }
@@ -3351,7 +3385,6 @@ private fun LibraryQueueScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text("最近听过", color = Color.White, fontSize = 17.sp)
-                            Text("点击直接后台静默续听", color = Color.White.copy(alpha = 0.54f), fontSize = 12.sp)
                         }
 
                         if (spotifyAccount.recentlyPlayed.isEmpty()) {
@@ -3359,9 +3392,8 @@ private fun LibraryQueueScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(110.dp)
-                                    .clip(RoundedCornerShape(20.dp))
-                                    .background(Color.White.copy(alpha = 0.05f))
-                                    .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(20.dp)),
+                                    .clip(RoundedCornerShape(24.dp))
+                                    .background(Color.White.copy(alpha = 0.05f)),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text(
@@ -3384,10 +3416,9 @@ private fun LibraryQueueScreen(
                                         modifier = Modifier
                                             .width(216.dp)
                                             .height(110.dp)
-                                            .clip(RoundedCornerShape(20.dp))
+                                            .clip(RoundedCornerShape(24.dp))
                                             .auraHover()
                                             .background(Color.White.copy(alpha = 0.075f))
-                                            .border(1.dp, Color.White.copy(alpha = 0.13f), RoundedCornerShape(20.dp))
                                             .clickable {
                                                 onPlayCollectionTrack(track, spotifyAccount.recentlyPlayed, null)
                                             }
@@ -3397,7 +3428,7 @@ private fun LibraryQueueScreen(
                                     ) {
                                         ArtworkThumb(bitmap = art, size = 76.dp, corner = 14.dp)
                                         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                            Text(track.title, color = Color.White, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis, lineHeight = 18.sp)
+                                            Text(track.title, color = Color.White, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                             Text(track.artist, color = Color.White.copy(alpha = 0.62f), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                         }
                                     }
@@ -3418,7 +3449,6 @@ private fun LibraryQueueScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text("我的个人歌单 (${spotifyAccount.userPlaylists.size})", color = Color.White, fontSize = 20.sp)
-                            Text("私人与收藏歌单实时同步 · 横滑浏览", color = Color(0xFF4ADE80).copy(alpha = 0.85f), fontSize = 12.sp)
                         }
 
                         LazyRow(
@@ -3434,14 +3464,13 @@ private fun LibraryQueueScreen(
                                     modifier = Modifier
                                         .width(248.dp)
                                         .height(134.dp)
-                                        .clip(RoundedCornerShape(22.dp))
+                                        .clip(RoundedCornerShape(24.dp))
                                         .auraHover()
                                         .background(
                                             Brush.linearGradient(
                                                 listOf(Color(0xFF1F2937), Color(0xFF111827))
                                             )
                                         )
-                                        .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(22.dp))
                                         .clickable { onOpenUserPlaylist(pl) }
                                 ) {
                                     if (coverBmp != null) {
@@ -3469,7 +3498,7 @@ private fun LibraryQueueScreen(
                                         modifier = Modifier.align(Alignment.BottomStart).padding(14.dp),
                                         verticalArrangement = Arrangement.spacedBy(3.dp)
                                     ) {
-                                        Text(pl.name, color = Color.White, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(pl.name, color = Color.White, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                         Text(
                                             text = "${pl.trackCount} 首 · ${pl.ownerName.ifBlank { "Spotify" }}",
                                             color = Color.White.copy(alpha = 0.80f),
@@ -3481,12 +3510,11 @@ private fun LibraryQueueScreen(
 
                                     GlassCircleButton(
                                         size = 36.dp,
-                                        containerColor = Color(0xFF1DB954).copy(alpha = 0.92f),
-                                        borderColor = Color.White.copy(alpha = 0.38f),
+                                        containerColor = Color.White.copy(alpha = 0.22f),
                                         onClick = { onPlayPlaylistUri(pl.uri, pl.name) },
                                         modifier = Modifier.align(Alignment.TopEnd).padding(10.dp)
                                     ) {
-                                        AuraIcon(AuraIconKind.Play, tint = Color(0xFF07140D), size = 14.dp)
+                                        AuraIcon(AuraIconKind.Play, tint = Color.White, size = 14.dp)
                                     }
                                 }
                             }
@@ -3496,17 +3524,17 @@ private fun LibraryQueueScreen(
             }
         }
 
-        // 4. Official Spotify Curated Playlists
-        item {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("Spotify 官方精选歌单", color = Color.White, fontSize = 21.sp)
-                    Text("点卡片看完整歌单 · 点播放键直接开播", color = Color.White.copy(alpha = 0.56f), fontSize = 12.sp)
-                }
+        // 4. Official Spotify Curated Playlists (only when Spotify is installed or connected)
+        if (isSpotifyInstalled || spotifyAccount.isConnected) {
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Spotify 精选歌单", color = Color.White, fontSize = 20.sp)
+                    }
 
                 val rows = MusicCatalogRepository.curatedPlaylists.chunked(4)
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -3522,7 +3550,7 @@ private fun LibraryQueueScreen(
                                     modifier = Modifier
                                         .weight(1f)
                                         .height(126.dp)
-                                        .clip(RoundedCornerShape(22.dp))
+                                        .clip(RoundedCornerShape(24.dp))
                                         .auraSpatialCardHover(popScale = 1.042f)
                                         .background(
                                             Brush.linearGradient(
@@ -3532,7 +3560,6 @@ private fun LibraryQueueScreen(
                                                 )
                                             )
                                         )
-                                        .border(1.dp, Color.White.copy(alpha = 0.24f), RoundedCornerShape(22.dp))
                                         .clickable { onOpenCuratedPlaylist(pl) }
                                 ) {
                                     if (coverBmp != null) {
@@ -3556,7 +3583,7 @@ private fun LibraryQueueScreen(
                                         modifier = Modifier.align(Alignment.BottomStart).padding(14.dp),
                                         verticalArrangement = Arrangement.spacedBy(3.dp)
                                     ) {
-                                        Text(pl.title, color = Color.White, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(pl.title, color = Color.White, fontSize = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                         Text(
                                             text = if (detail != null) "${pl.subtitle} · ${detail.tracks.size}首" else pl.subtitle,
                                             color = Color.White.copy(alpha = 0.80f),
@@ -3582,17 +3609,20 @@ private fun LibraryQueueScreen(
                 }
             }
         }
-
-        // 5. Current Live Spotify Queue
-        item {
-            Text("当前 Spotify 播放队列 (${state.queue.size})", color = Color.White, fontSize = 20.sp)
         }
 
-        if (state.queue.isEmpty()) {
+        // 5. Current Live Spotify Queue (only shown when Spotify session has tracks)
+        if (state.queue.isNotEmpty() || spotifyAccount.isConnected) {
             item {
-                Text("点选上方任意歌单或单曲即可生成播放队列", color = Color.White.copy(alpha = 0.58f), fontSize = 14.sp)
+                Text("当前 Spotify 播放队列 (${state.queue.size})", color = Color.White, fontSize = 20.sp)
             }
-        } else {
+        }
+
+        if (state.queue.isEmpty() && spotifyAccount.isConnected) {
+            item {
+                Text("点选上方任意歌单或单曲即可生成播放队列", color = Color.White.copy(alpha = 0.58f), fontSize = 13.sp)
+            }
+        } else if (state.queue.isNotEmpty()) {
             val paired = state.queue.chunked(2)
             items(paired) { pair ->
                 Row(
@@ -3609,11 +3639,6 @@ private fun LibraryQueueScreen(
                                 .clip(RoundedCornerShape(16.dp))
                                 .auraHover()
                                 .background(if (q.isActive) accentColor.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.065f))
-                                .border(
-                                    1.dp,
-                                    if (q.isActive) accentColor.copy(alpha = 0.58f) else Color.White.copy(alpha = 0.11f),
-                                    RoundedCornerShape(16.dp)
-                                )
                                 .clickable { onSkipQueueItem(q) }
                                 .padding(12.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -3621,8 +3646,8 @@ private fun LibraryQueueScreen(
                         ) {
                             ArtworkThumb(bitmap = q.artwork ?: remoteBmp, size = 46.dp, corner = 11.dp)
                             Column(modifier = Modifier.weight(1f)) {
-                                Text(q.title, color = Color.White, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text(q.subtitle, color = Color.White.copy(alpha = 0.60f), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(q.title, color = Color.White, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(q.subtitle, color = Color.White.copy(alpha = 0.60f), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                             if (q.isActive) {
                                 LiveAudioWaveBars(isPlaying = state.isPlaying, color = accentColor, barCount = 3, height = 14.dp)
@@ -3659,13 +3684,6 @@ private fun SpotifyAccountBanner(
                         )
                     )
                 )
-                .border(
-                    1.dp,
-                    Brush.horizontalGradient(
-                        listOf(Color(0xFF1DB954).copy(alpha = 0.60f), Color.White.copy(alpha = 0.16f))
-                    ),
-                    RoundedCornerShape(24.dp)
-                )
                 .padding(horizontal = 22.dp, vertical = 18.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(18.dp)
@@ -3674,15 +3692,14 @@ private fun SpotifyAccountBanner(
                 modifier = Modifier
                     .size(48.dp)
                     .clip(CircleShape)
-                    .background(Color(0xFF1DB954).copy(alpha = 0.24f))
-                    .border(1.dp, Color(0xFF1DB954).copy(alpha = 0.60f), CircleShape),
+                    .background(Color(0xFF1DB954).copy(alpha = 0.24f)),
                 contentAlignment = Alignment.Center
             ) {
                 AuraIcon(AuraIconKind.User, tint = Color(0xFF4ADE80), size = 24.dp)
             }
 
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text("连接你的 Spotify 个人账号", color = Color.White, fontSize = 18.sp)
+                Text("连接你的 Spotify 个人账号", color = Color.White, fontSize = 17.sp)
                 Text(
                     text = "同步个人歌单、红心喜欢与最近播放（游客模式免登即可畅享下方官方歌单、动态封面与巨幕 MV）",
                     color = Color.White.copy(alpha = 0.74f),
@@ -3700,7 +3717,6 @@ private fun SpotifyAccountBanner(
                         .clip(RoundedCornerShape(100.dp))
                         .auraHover()
                         .background(Color.White.copy(alpha = 0.10f))
-                        .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(100.dp))
                         .clickable(onClick = onOpenByok)
                         .padding(horizontal = 14.dp, vertical = 11.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -3708,7 +3724,7 @@ private fun SpotifyAccountBanner(
                 ) {
                     AuraIcon(AuraIconKind.KeySettings, tint = Color.White.copy(alpha = 0.88f), size = 14.dp)
                     Text(
-                        text = if (account.customClientId.isNotBlank()) "BYOK 已配" else "BYOK",
+                        text = if (account.customClientId.isNotBlank()) "已自定义配置" else "开发者设置",
                         color = Color.White.copy(alpha = 0.90f),
                         fontSize = 13.sp
                     )
@@ -3728,7 +3744,7 @@ private fun SpotifyAccountBanner(
                     Text(
                         text = if (account.isAuthenticating) "等待授权..." else "立即连接 Spotify",
                         color = Color(0xFF06160D),
-                        fontSize = 14.sp
+                        fontSize = 13.sp
                     )
                 }
             }
@@ -3742,13 +3758,6 @@ private fun SpotifyAccountBanner(
             .fillMaxWidth()
             .clip(RoundedCornerShape(24.dp))
             .background(Color.White.copy(alpha = 0.075f))
-            .border(
-                1.dp,
-                Brush.horizontalGradient(
-                    listOf(Color(0xFF1DB954).copy(alpha = 0.45f), Color.White.copy(alpha = 0.14f))
-                ),
-                RoundedCornerShape(24.dp)
-            )
             .padding(horizontal = 20.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(14.dp)
@@ -3757,8 +3766,7 @@ private fun SpotifyAccountBanner(
             modifier = Modifier
                 .size(46.dp)
                 .clip(CircleShape)
-                .background(Color(0xFF1DB954).copy(alpha = 0.24f))
-                .border(1.2.dp, Color(0xFF4ADE80).copy(alpha = 0.70f), CircleShape),
+                .background(Color(0xFF1DB954).copy(alpha = 0.24f)),
             contentAlignment = Alignment.Center
         ) {
             if (avatarBmp != null) {
@@ -3784,16 +3792,23 @@ private fun SpotifyAccountBanner(
                     color = Color.White,
                     fontSize = 17.sp
                 )
-                Box(
+                Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(100.dp))
-                        .background(Color(0xFF1DB954).copy(alpha = 0.22f))
-                        .border(1.dp, Color(0xFF4ADE80).copy(alpha = 0.55f), RoundedCornerShape(100.dp))
-                        .padding(horizontal = 9.dp, vertical = 2.dp)
+                        .background(Color.White.copy(alpha = 0.12f))
+                        .padding(horizontal = 10.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF34D399))
+                    )
                     Text(
-                        text = if (account.profile?.isPremium == true) "Premium 后台无损直驱" else "Spotify 个人曲库 · 实时同步",
-                        color = Color(0xFF4ADE80),
+                        text = if (account.profile?.isPremium == true) "Spotify Premium" else "Spotify 已连接",
+                        color = Color.White.copy(alpha = 0.90f),
                         fontSize = 11.sp
                     )
                 }
@@ -3802,7 +3817,7 @@ private fun SpotifyAccountBanner(
                 text = if (account.isLoadingLibrary) "正在同步个人歌单、红心与最近播放..."
                 else "${account.userPlaylists.size} 个个人歌单  ·  ${account.likedTotal} 首红心喜欢  ·  ${account.recentlyPlayed.size} 首最近播放",
                 color = Color.White.copy(alpha = 0.66f),
-                fontSize = 12.sp
+                fontSize = 11.sp
             )
         }
 
@@ -3811,14 +3826,13 @@ private fun SpotifyAccountBanner(
                 .clip(RoundedCornerShape(100.dp))
                 .auraHover()
                 .background(Color.White.copy(alpha = 0.10f))
-                .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(100.dp))
                 .clickable(enabled = !account.isLoadingLibrary, onClick = onRefresh)
                 .padding(horizontal = 14.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             AuraIcon(AuraIconKind.Refresh, tint = accentColor, size = 14.dp)
-            Text("同步曲库", color = Color.White, fontSize = 12.sp)
+            Text("同步曲库", color = Color.White, fontSize = 11.sp)
         }
 
         Box(
@@ -3826,11 +3840,10 @@ private fun SpotifyAccountBanner(
                 .clip(RoundedCornerShape(100.dp))
                 .auraHover()
                 .background(Color.White.copy(alpha = 0.08f))
-                .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(100.dp))
                 .clickable(onClick = onOpenByok)
                 .padding(horizontal = 12.dp, vertical = 8.dp)
         ) {
-            Text("BYOK", color = Color.White.copy(alpha = 0.78f), fontSize = 12.sp)
+            Text("开发者设置", color = Color.White.copy(alpha = 0.78f), fontSize = 11.sp)
         }
 
         Box(
@@ -3838,11 +3851,10 @@ private fun SpotifyAccountBanner(
                 .clip(RoundedCornerShape(100.dp))
                 .auraHover()
                 .background(Color.White.copy(alpha = 0.07f))
-                .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(100.dp))
                 .clickable(onClick = onDisconnect)
                 .padding(horizontal = 12.dp, vertical = 8.dp)
         ) {
-            Text("断开", color = Color.White.copy(alpha = 0.68f), fontSize = 12.sp)
+            Text("断开", color = Color.White.copy(alpha = 0.68f), fontSize = 11.sp)
         }
     }
 }
@@ -3904,7 +3916,6 @@ private fun VideoCinemaScreen(
                         .clip(RoundedCornerShape(100.dp))
                         .auraHover()
                         .background(Color.White.copy(alpha = 0.11f))
-                        .border(1.dp, Color.White.copy(alpha = 0.20f), RoundedCornerShape(100.dp))
                         .clickable(onClick = onBackToAudio)
                         .padding(horizontal = 14.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -3936,11 +3947,6 @@ private fun VideoCinemaScreen(
                             .clip(RoundedCornerShape(100.dp))
                             .auraHover()
                             .background(if (hasNewTrackToSync) accentColor.copy(alpha = 0.36f) else accentColor.copy(alpha = 0.24f))
-                            .border(
-                                1.dp,
-                                if (hasNewTrackToSync) accentColor.copy(alpha = 0.85f) else accentColor.copy(alpha = 0.56f),
-                                RoundedCornerShape(100.dp)
-                            )
                             .clickable(onClick = onMatchCurrentTrack)
                             .padding(horizontal = 13.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -3956,48 +3962,44 @@ private fun VideoCinemaScreen(
                     }
                 }
 
-                // Bilibili Account Pill (QR login unlocks 1080P+ / 1080P60 / 4K, max width guarded!)
-                val biliAvatar = rememberRemoteBitmap(biliAccount.avatarUrl, maxDim = 96)
-                Row(
-                    modifier = Modifier
-                        .widthIn(max = 176.dp)
-                        .clip(RoundedCornerShape(100.dp))
-                        .auraHover()
-                        .background(
-                            if (biliAccount.isConnected) Color(0xFFFB7299).copy(alpha = 0.24f)
-                            else Color(0xFFFB7299).copy(alpha = 0.16f)
+                // Bilibili Account Pill (experimental debug only — hidden in compliant release builds)
+                if (SourcePolicy.experimentalEnabled) {
+                    val biliAvatar = rememberRemoteBitmap(biliAccount.avatarUrl, maxDim = 96)
+                    Row(
+                        modifier = Modifier
+                            .widthIn(max = 176.dp)
+                            .clip(RoundedCornerShape(100.dp))
+                            .auraHover()
+                            .background(
+                                if (biliAccount.isConnected) Color(0xFFFB7299).copy(alpha = 0.24f)
+                                else Color(0xFFFB7299).copy(alpha = 0.16f)
+                            )
+                            .clickable(onClick = onOpenBiliAccount)
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp)
+                    ) {
+                        if (biliAccount.isConnected && biliAvatar != null) {
+                            val img = remember(biliAvatar) { biliAvatar.asImageBitmap() }
+                            Image(
+                                bitmap = img,
+                                contentDescription = "Bilibili Avatar",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.size(18.dp).clip(CircleShape)
+                            )
+                        } else {
+                            AuraIcon(AuraIconKind.User, tint = Color(0xFFFB7299), size = 14.dp)
+                        }
+                        Text(
+                            text = if (biliAccount.isConnected) {
+                                if (biliAccount.isVip) "${biliAccount.uname} · 4K" else "${biliAccount.uname} · 1080P"
+                            } else "B站解锁 1080P+/4K",
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
-                        .border(
-                            1.dp,
-                            if (biliAccount.isConnected) Color(0xFFFB7299).copy(alpha = 0.72f)
-                            else Color(0xFFFB7299).copy(alpha = 0.48f),
-                            RoundedCornerShape(100.dp)
-                        )
-                        .clickable(onClick = onOpenBiliAccount)
-                        .padding(horizontal = 12.dp, vertical = 9.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(7.dp)
-                ) {
-                    if (biliAccount.isConnected && biliAvatar != null) {
-                        val img = remember(biliAvatar) { biliAvatar.asImageBitmap() }
-                        Image(
-                            bitmap = img,
-                            contentDescription = "Bilibili Avatar",
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.size(18.dp).clip(CircleShape)
-                        )
-                    } else {
-                        AuraIcon(AuraIconKind.User, tint = Color(0xFFFB7299), size = 14.dp)
                     }
-                    Text(
-                        text = if (biliAccount.isConnected) {
-                            if (biliAccount.isVip) "${biliAccount.uname} · 4K" else "${biliAccount.uname} · 1080P"
-                        } else "B站解锁 1080P+/4K",
-                        color = Color.White,
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
                 }
 
                 Row(
@@ -4007,11 +4009,6 @@ private fun VideoCinemaScreen(
                         .background(
                             if (isCinemaDimmed) accentColor.copy(alpha = 0.32f)
                             else Color.White.copy(alpha = 0.11f)
-                        )
-                        .border(
-                            1.dp,
-                            if (isCinemaDimmed) accentColor.copy(alpha = 0.72f) else Color.White.copy(alpha = 0.22f),
-                            RoundedCornerShape(100.dp)
                         )
                         .clickable(onClick = onToggleCinemaDim)
                         .padding(horizontal = 13.dp, vertical = 10.dp),
@@ -4027,7 +4024,6 @@ private fun VideoCinemaScreen(
                         .clip(RoundedCornerShape(100.dp))
                         .auraHover()
                         .background(Color.White.copy(alpha = 0.12f))
-                        .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(100.dp))
                         .clickable(onClick = onToggleFullscreen)
                         .padding(horizontal = 14.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -4076,13 +4072,12 @@ private fun VideoCinemaScreen(
                         .fillMaxHeight()
                         .clip(RoundedCornerShape(24.dp))
                         .background(Color.White.copy(alpha = 0.065f))
-                        .border(1.dp, Color.White.copy(alpha = 0.13f), RoundedCornerShape(24.dp))
                         .padding(14.dp)
                 ) {
                     Text(
                         text = "MV 与现场源 (${mvItems.size})",
                         color = Color.White.copy(alpha = 0.92f),
-                        fontSize = 15.sp,
+                        fontSize = 13.sp,
                         modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
                     )
                     Spacer(Modifier.height(8.dp))
@@ -4106,14 +4101,9 @@ private fun VideoCinemaScreen(
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clip(RoundedCornerShape(14.dp))
+                                        .clip(RoundedCornerShape(16.dp))
                                         .auraHover()
                                         .background(if (isSel) accentColor.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.055f))
-                                        .border(
-                                            1.dp,
-                                            if (isSel) accentColor.copy(alpha = 0.62f) else Color.White.copy(alpha = 0.09f),
-                                            RoundedCornerShape(14.dp)
-                                        )
                                         .clickable { onSelectMv(item) }
                                         .padding(8.dp),
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -4123,7 +4113,7 @@ private fun VideoCinemaScreen(
                                         modifier = Modifier
                                             .width(98.dp)
                                             .aspectRatio(16f / 9f)
-                                            .clip(RoundedCornerShape(10.dp))
+                                            .clip(RoundedCornerShape(16.dp))
                                             .background(Color(0xFF141824))
                                     ) {
                                         if (thumb != null) {
@@ -4140,11 +4130,11 @@ private fun VideoCinemaScreen(
                                                 modifier = Modifier
                                                     .align(Alignment.BottomEnd)
                                                     .padding(4.dp)
-                                                    .clip(RoundedCornerShape(6.dp))
+                                                    .clip(RoundedCornerShape(16.dp))
                                                     .background(Color.Black.copy(alpha = 0.72f))
                                                     .padding(horizontal = 5.dp, vertical = 2.dp)
                                             ) {
-                                                Text(item.durationText, color = Color.White, fontSize = 10.sp)
+                                                Text(item.durationText, color = Color.White, fontSize = 11.sp)
                                             }
                                         }
                                     }
@@ -4197,7 +4187,7 @@ private fun Modifier.horizontalFadeEdge(): Modifier = this
     }
 
 @Composable
-private fun SegmentedGlassChip(
+internal fun SegmentedGlassChip(
     label: String,
     icon: AuraIconKind,
     selected: Boolean,
@@ -4232,8 +4222,7 @@ private fun ArtworkThumb(
         modifier = Modifier
             .size(size)
             .clip(RoundedCornerShape(corner))
-            .background(Color.White.copy(alpha = 0.10f))
-            .border(0.8.dp, Color.White.copy(alpha = 0.20f), RoundedCornerShape(corner)),
+            .background(Color.White.copy(alpha = 0.10f)),
         contentAlignment = Alignment.Center
     ) {
         if (bitmap != null) {
@@ -4256,20 +4245,19 @@ private fun PermissionEmptyCard(onGrant: () -> Unit) {
         Column(
             modifier = Modifier
                 .width(460.dp)
-                .clip(RoundedCornerShape(28.dp))
+                .clip(RoundedCornerShape(32.dp))
                 .background(Color.White.copy(alpha = 0.08f))
-                .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(28.dp))
                 .padding(32.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             AuraIcon(AuraIconKind.MusicNote, tint = Color.White, size = 44.dp)
             Spacer(Modifier.height(16.dp))
-            Text("开启媒体会话同步", color = Color.White, fontSize = 22.sp)
+            Text("开启媒体会话同步", color = Color.White, fontSize = 20.sp)
             Spacer(Modifier.height(10.dp))
             Text(
                 text = "授权通知访问后，Aura Music 将直连后台 Spotify，支持空间动效封面、双语同步歌词、播控和队列切歌。",
                 color = Color.White.copy(alpha = 0.74f),
-                fontSize = 14.sp,
+                fontSize = 13.sp,
                 lineHeight = 20.sp
             )
             Spacer(Modifier.height(22.dp))
@@ -4281,7 +4269,7 @@ private fun PermissionEmptyCard(onGrant: () -> Unit) {
                     .clickable(onClick = onGrant)
                     .padding(horizontal = 24.dp, vertical = 12.dp)
             ) {
-                Text("立即授权", color = Color(0xFF0A0D16), fontSize = 14.sp)
+                Text("立即授权", color = Color(0xFF0A0D16), fontSize = 13.sp)
             }
         }
     }
@@ -4312,6 +4300,7 @@ private fun MiniCoverStage(
     onNext: () -> Unit,
     isFloatingLyricsOpen: Boolean,
     onToggleFloatingLyrics: () -> Unit,
+    ambientScene: AmbientScene = AmbientScene.OFF,
     onExpand: () -> Unit,
 ) {
     var interactionTick by remember { mutableIntStateOf(0) }
@@ -4326,7 +4315,7 @@ private fun MiniCoverStage(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .clip(RoundedCornerShape(38.dp))
+            .clip(RoundedCornerShape(32.dp))
             .background(palette.deepBase)
             .auraHover()
             .clickable(
@@ -4376,34 +4365,36 @@ private fun MiniCoverStage(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .border(
-                    width = 1.4.dp,
-                    brush = Brush.linearGradient(
-                        listOf(
-                            Color.White.copy(alpha = 0.42f),
-                            Color.White.copy(alpha = 0.08f),
-                            Color.White.copy(alpha = 0.24f)
-                        )
-                    ),
-                    shape = RoundedCornerShape(38.dp)
-                )
         )
 
-        // Subtle paused pill badge when paused and overlay is hidden so playback state is always clear at a glance
-        if (!showOverlay && !isPlaying) {
+        // Subtle paused or active-ambient pill badge when overlay is hidden
+        if (!showOverlay && (!isPlaying || ambientScene != AmbientScene.OFF)) {
             Row(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .padding(bottom = 18.dp)
                     .clip(RoundedCornerShape(100.dp))
-                    .background(Color.Black.copy(alpha = 0.52f))
-                    .border(0.8.dp, Color.White.copy(alpha = 0.24f), RoundedCornerShape(100.dp))
+                    .background(Color.Black.copy(alpha = 0.54f))
                     .padding(horizontal = 11.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
-                AuraIcon(AuraIconKind.Pause, tint = Color.White.copy(alpha = 0.88f), size = 10.dp)
-                Text(if (isIdle) "轻点开唱" else "已暂停", color = Color.White.copy(alpha = 0.88f), fontSize = 11.sp)
+                if (ambientScene != AmbientScene.OFF) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF34D399))
+                    )
+                    Text(
+                        text = if (isPlaying) "${ambientScene.title} · 混音中" else "${ambientScene.title} · 专注中",
+                        color = Color(0xFFD1FAE5),
+                        fontSize = 11.sp
+                    )
+                } else {
+                    AuraIcon(AuraIconKind.Pause, tint = Color.White.copy(alpha = 0.88f), size = 10.dp)
+                    Text(if (isIdle) "轻点开唱" else "已暂停", color = Color.White.copy(alpha = 0.88f), fontSize = 11.sp)
+                }
             }
         }
 
@@ -4456,8 +4447,8 @@ private fun MiniCoverStage(
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(title, color = Color.White, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(artist, color = Color.White.copy(alpha = 0.72f), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(title, color = Color.White, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(artist, color = Color.White.copy(alpha = 0.72f), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     GlassCircleButton(
                         size = 38.dp,
@@ -4566,6 +4557,7 @@ private fun BilibiliLoginOverlay(
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .offset(z = 60.dp)
             .background(Color.Black.copy(alpha = 0.66f))
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
@@ -4577,9 +4569,9 @@ private fun BilibiliLoginOverlay(
         Column(
             modifier = Modifier
                 .width(440.dp)
-                .clip(RoundedCornerShape(30.dp))
+                .clip(RoundedCornerShape(32.dp))
                 .background(Color(0xF2101524))
-                .border(1.2.dp, Color(0xFFFB7299).copy(alpha = 0.45f), RoundedCornerShape(30.dp))
+                .border(1.2.dp, Color(0xFFFB7299).copy(alpha = 0.45f), RoundedCornerShape(32.dp))
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -4617,8 +4609,7 @@ private fun BilibiliLoginOverlay(
                     modifier = Modifier
                         .size(72.dp)
                         .clip(CircleShape)
-                        .background(Color(0xFFFB7299).copy(alpha = 0.22f))
-                        .border(2.dp, Color(0xFFFB7299).copy(alpha = 0.75f), CircleShape),
+                        .background(Color(0xFFFB7299).copy(alpha = 0.22f)),
                     contentAlignment = Alignment.Center
                 ) {
                     if (avatarBmp != null) {
@@ -4638,13 +4629,12 @@ private fun BilibiliLoginOverlay(
                     modifier = Modifier
                         .clip(RoundedCornerShape(100.dp))
                         .background(Color(0xFFFB7299).copy(alpha = 0.24f))
-                        .border(1.dp, Color(0xFFFB7299).copy(alpha = 0.70f), RoundedCornerShape(100.dp))
                         .padding(horizontal = 14.dp, vertical = 5.dp)
                 ) {
                     Text(
                         text = account.vipLabel.ifBlank { if (account.isVip) "大会员 · 已解锁 1080P60 / 4K 超清" else "已登录 · 已解锁 1080P 高清" },
                         color = Color(0xFFFFB4C8),
-                        fontSize = 12.sp
+                        fontSize = 11.sp
                     )
                 }
                 Text(
@@ -4662,7 +4652,6 @@ private fun BilibiliLoginOverlay(
                             .clip(RoundedCornerShape(100.dp))
                             .auraHover()
                             .background(Color.White.copy(alpha = 0.12f))
-                            .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(100.dp))
                             .clickable(onClick = onLogout)
                             .padding(horizontal = 18.dp, vertical = 10.dp)
                     ) {
@@ -4690,7 +4679,7 @@ private fun BilibiliLoginOverlay(
                 Box(
                     modifier = Modifier
                         .size(216.dp)
-                        .clip(RoundedCornerShape(22.dp))
+                        .clip(RoundedCornerShape(24.dp))
                         .background(Color.White)
                         .padding(10.dp),
                     contentAlignment = Alignment.Center
@@ -4750,6 +4739,7 @@ private fun SpotifyByokOverlay(
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .offset(z = 60.dp)
             .background(Color.Black.copy(alpha = 0.68f))
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
@@ -4761,9 +4751,9 @@ private fun SpotifyByokOverlay(
         Column(
             modifier = Modifier
                 .width(520.dp)
-                .clip(RoundedCornerShape(30.dp))
+                .clip(RoundedCornerShape(32.dp))
                 .background(Color(0xF20D1220))
-                .border(1.2.dp, Color(0xFF1DB954).copy(alpha = 0.50f), RoundedCornerShape(30.dp))
+                .border(1.2.dp, Color(0xFF1DB954).copy(alpha = 0.50f), RoundedCornerShape(32.dp))
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -4782,7 +4772,7 @@ private fun SpotifyByokOverlay(
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     AuraIcon(AuraIconKind.KeySettings, tint = Color(0xFF4ADE80), size = 20.dp)
-                    Text("Spotify 自定义 Client ID (BYOK)", color = Color.White, fontSize = 19.sp)
+                    Text("Spotify 自定义 Client ID (BYOK)", color = Color.White, fontSize = 20.sp)
                 }
                 GlassCircleButton(size = 34.dp, onClick = onDismiss) {
                     AuraIcon(AuraIconKind.Close, tint = Color.White, size = 15.dp)
@@ -4799,15 +4789,14 @@ private fun SpotifyByokOverlay(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
+                    .clip(RoundedCornerShape(16.dp))
                     .background(Color.White.copy(alpha = 0.06f))
-                    .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(14.dp))
                     .padding(horizontal = 14.dp, vertical = 10.dp)
             ) {
                 Text(
                     text = "Redirect URI：${SpotifyApiClient.REDIRECT_URI}",
                     color = accentColor.copy(alpha = 0.95f),
-                    fontSize = 12.5.sp
+                    fontSize = 13.sp
                 )
             }
 
@@ -4816,7 +4805,6 @@ private fun SpotifyByokOverlay(
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(16.dp))
                     .background(Color.Black.copy(alpha = 0.36f))
-                    .border(1.dp, Color(0xFF1DB954).copy(alpha = 0.45f), RoundedCornerShape(16.dp))
                     .padding(horizontal = 16.dp, vertical = 14.dp)
             ) {
                 if (inputId.isEmpty()) {
@@ -4827,14 +4815,14 @@ private fun SpotifyByokOverlay(
                             "粘贴 32 位 Spotify Client ID（留空则使用默认）"
                         },
                         color = Color.White.copy(alpha = 0.42f),
-                        fontSize = 14.sp
+                        fontSize = 13.sp
                     )
                 }
                 BasicTextField(
                     value = inputId,
                     onValueChange = { inputId = it.trim() },
                     singleLine = true,
-                    textStyle = TextStyle(color = Color.White, fontSize = 14.sp),
+                    textStyle = TextStyle(color = Color.White, fontSize = 13.sp),
                     cursorBrush = SolidColor(Color(0xFF4ADE80)),
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -4870,7 +4858,7 @@ private fun SpotifyByokOverlay(
                         .clickable { onSave(inputId) }
                         .padding(horizontal = 22.dp, vertical = 10.dp)
                 ) {
-                    Text("保存配置", color = Color(0xFF06160D), fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    Text("保存配置", color = Color(0xFF06160D), fontSize = 13.sp, fontWeight = FontWeight.Normal)
                 }
             }
         }

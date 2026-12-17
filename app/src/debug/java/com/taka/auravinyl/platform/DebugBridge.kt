@@ -66,6 +66,16 @@ object DebugBridge {
     @Volatile
     var onOpenByokDialog: ((Boolean) -> Unit)? = null
     @Volatile
+    var onOpenSanctuaryDialog: ((Boolean) -> Unit)? = null
+    @Volatile
+    var onSetSoundstage: ((Int) -> Unit)? = null
+    @Volatile
+    var onSetAmbientScene: ((Int) -> Unit)? = null
+    @Volatile
+    var onEnterCompanion: ((Boolean) -> Unit)? = null
+    @Volatile
+    var onPlayQuickIndex: ((Int) -> Unit)? = null
+    @Volatile
     var onDumpState: (() -> String)? = null
 
     private var registered = false
@@ -242,6 +252,26 @@ object DebugBridge {
                             }
                             Log.i(TAG, "TEST_CONNECT($uri) -> $res")
                         }.start()
+                    }
+                    "sanctuary" -> {
+                        val show = (intent.getStringExtra("arg") ?: "1") != "0"
+                        Handler(Looper.getMainLooper()).post { onOpenSanctuaryDialog?.invoke(show) }
+                    }
+                    "soundstage" -> {
+                        val idx = intent.getStringExtra("arg")?.toIntOrNull() ?: 1
+                        Handler(Looper.getMainLooper()).post { onSetSoundstage?.invoke(idx) }
+                    }
+                    "ambient" -> {
+                        val idx = intent.getStringExtra("arg")?.toIntOrNull() ?: 1
+                        Handler(Looper.getMainLooper()).post { onSetAmbientScene?.invoke(idx) }
+                    }
+                    "companion" -> {
+                        val withRain = (intent.getStringExtra("arg") ?: "0") == "1"
+                        Handler(Looper.getMainLooper()).post { onEnterCompanion?.invoke(withRain) }
+                    }
+                    "play_quick" -> {
+                        val idx = intent.getStringExtra("arg")?.toIntOrNull() ?: 0
+                        Handler(Looper.getMainLooper()).post { onPlayQuickIndex?.invoke(idx) }
                     }
                 }
     }

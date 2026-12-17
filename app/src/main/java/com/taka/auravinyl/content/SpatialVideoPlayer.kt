@@ -272,7 +272,6 @@ fun SpatialVideoTheater(
         modifier = modifier
             .clip(RoundedCornerShape(24.dp))
             .background(Color(0xFF070910))
-            .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(24.dp))
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null
@@ -341,7 +340,7 @@ fun SpatialVideoTheater(
                     Text(
                         text = if (isLoadingStream) "正在解析超清 MV 流..." else "缓冲 ${stream?.qualityLabel ?: "高清"} 画质中...",
                         color = Color.White.copy(alpha = 0.90f),
-                        fontSize = 15.sp,
+                        fontSize = 13.sp,
                         fontWeight = FontWeight.Normal
                     )
                 }
@@ -359,7 +358,7 @@ fun SpatialVideoTheater(
                     Text(
                         text = displayError,
                         color = Color.White.copy(alpha = 0.82f),
-                        fontSize = 14.sp
+                        fontSize = 13.sp
                     )
                     if (onRetry != null) {
                         Spacer(Modifier.height(14.dp))
@@ -368,7 +367,6 @@ fun SpatialVideoTheater(
                                 .clip(RoundedCornerShape(100.dp))
                                 .auraHover()
                                 .background(Color.White.copy(alpha = 0.16f))
-                                .border(1.dp, Color.White.copy(alpha = 0.28f), RoundedCornerShape(100.dp))
                                 .clickable(onClick = onRetry)
                                 .padding(horizontal = 16.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -391,7 +389,7 @@ fun SpatialVideoTheater(
                     Text(
                         text = "从右侧选择一个 MV 或在上方搜索",
                         color = Color.White.copy(alpha = 0.65f),
-                        fontSize = 14.sp
+                        fontSize = 13.sp
                     )
                 }
             }
@@ -422,7 +420,7 @@ fun SpatialVideoTheater(
                     Text(
                         text = stream?.title.orEmpty(),
                         color = Color.White,
-                        fontSize = 15.sp,
+                        fontSize = 13.sp,
                         fontWeight = FontWeight.Normal,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -442,12 +440,6 @@ fun SpatialVideoTheater(
                                     if ((stream?.qn ?: 0) >= 112) Color(0xFFFB7299).copy(alpha = 0.34f)
                                     else accentColor.copy(alpha = 0.28f)
                                 )
-                                .border(
-                                    1.dp,
-                                    if ((stream?.qn ?: 0) >= 112) Color(0xFFFB7299).copy(alpha = 0.80f)
-                                    else accentColor.copy(alpha = 0.65f),
-                                    RoundedCornerShape(100.dp)
-                                )
                                 .clickable(enabled = hasMultiQualities) { showQualityMenu = !showQualityMenu }
                                 .padding(horizontal = 11.dp, vertical = 5.dp)
                         ) {
@@ -466,12 +458,6 @@ fun SpatialVideoTheater(
                                     .background(
                                         if (isCinemaDimmed) accentColor.copy(alpha = 0.34f)
                                         else Color.White.copy(alpha = 0.14f)
-                                    )
-                                    .border(
-                                        1.dp,
-                                        if (isCinemaDimmed) accentColor.copy(alpha = 0.78f)
-                                        else Color.White.copy(alpha = 0.24f),
-                                        RoundedCornerShape(100.dp)
                                     )
                                     .clickable {
                                         hudTick++
@@ -515,9 +501,8 @@ fun SpatialVideoTheater(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
                             .padding(top = 56.dp, end = 64.dp)
-                            .clip(RoundedCornerShape(18.dp))
+                            .clip(RoundedCornerShape(16.dp))
                             .background(Color(0xE80D1220))
-                            .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(18.dp))
                             .padding(8.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
@@ -525,7 +510,7 @@ fun SpatialVideoTheater(
                             val isSel = qn == stream.qn
                             Box(
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(12.dp))
+                                    .clip(RoundedCornerShape(16.dp))
                                     .auraHover()
                                     .background(if (isSel) accentColor.copy(alpha = 0.28f) else Color.Transparent)
                                     .clickable {
@@ -537,7 +522,7 @@ fun SpatialVideoTheater(
                                 Text(
                                     text = if (isSel) "✓ $label" else label,
                                     color = if (isSel) Color.White else Color.White.copy(alpha = 0.78f),
-                                    fontSize = 12.sp
+                                    fontSize = 11.sp
                                 )
                             }
                         }
@@ -596,7 +581,7 @@ fun SpatialVideoTheater(
                         Text(
                             text = "${formatDurationMs(if (isDragging) (dragFraction * durationMs).toLong() else positionMs)} / ${formatDurationMs(durationMs)}",
                             color = Color.White.copy(alpha = 0.78f),
-                            fontSize = 12.sp
+                            fontSize = 11.sp
                         )
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(12.dp),

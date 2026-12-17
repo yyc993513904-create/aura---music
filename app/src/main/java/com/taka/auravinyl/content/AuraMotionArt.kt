@@ -43,6 +43,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -72,7 +73,9 @@ import com.pico.spatial.ui.foundation.hover.spatialHoverEffect
 import com.pico.spatial.ui.foundation.hover.spring as spatialHoverSpring
 import com.pico.spatial.ui.foundation.layout.offset
 import com.pico.spatial.ui.graphics.SpatialHoverStyle
+import com.taka.auravinyl.data.AudioEnergySnapshot
 import com.taka.auravinyl.data.ResolvedVideoStream
+import com.taka.auravinyl.data.SpatialPlaybackStateBus
 import com.taka.auravinyl.media.AmbientPalette
 import kotlin.math.PI
 import kotlin.math.cos
@@ -97,7 +100,8 @@ fun Modifier.auraSpatialCardHover(popScale: Float = 1.038f): Modifier =
         }
 
 /**
- * Apple Music / visionOS Liquid Jewel Mesh Aurora backdrop.
+ * Apple Music / visionOS translucent album-color glass wash over PICO OS 6 native system material.
+ * Keeps the window genuinely frosted & transparent to the user's room while calmly tinting with album art.
  */
 @Composable
 fun LiquidMeshAuroraBackdrop(
@@ -111,42 +115,22 @@ fun LiquidMeshAuroraBackdrop(
     val cPrimary by animateColorAsState(palette.primary, tween(1200, easing = FastOutSlowInEasing), label = "cP")
     val cSecondary by animateColorAsState(palette.secondary, tween(1200, easing = FastOutSlowInEasing), label = "cS")
     val cTertiary by animateColorAsState(palette.tertiary, tween(1200, easing = FastOutSlowInEasing), label = "cT")
-    val cAccent by animateColorAsState(palette.accent, tween(1200, easing = FastOutSlowInEasing), label = "cA")
     val cDeep by animateColorAsState(palette.deepBase, tween(1200, easing = FastOutSlowInEasing), label = "cD")
 
-    var phase by remember { mutableFloatStateOf(0f) }
-    var speedFactor by remember { mutableFloatStateOf(if (isPlaying) 1f else 0.14f) }
-
-    LaunchedEffect(isPlaying, dimForVideo, isInteractive) {
-        if (!isInteractive) return@LaunchedEffect
-        var lastNs = 0L
-        while (true) {
-            withFrameNanos { now ->
-                if (lastNs != 0L) {
-                    val dt = ((now - lastNs) / 1_000_000_000f).coerceIn(0f, 0.05f)
-                    val targetSpeed = when {
-                        dimForVideo -> 0.06f
-                        isPlaying -> 1.0f
-                        else -> 0.14f
-                    }
-                    speedFactor += (targetSpeed - speedFactor) * (dt * 2.4f).coerceAtMost(1f)
-                    phase = (phase + dt * 0.45f * speedFactor) % (2f * PI.toFloat() * 100f)
-                }
-                lastNs = now
-            }
-        }
-    }
-
-    val moteAlpha by animateFloatAsState(
-        targetValue = if (isPlaying && !dimForVideo) 1f else 0f,
-        animationSpec = tween(900),
-        label = "motes"
+    val baseTintAlpha by animateFloatAsState(
+        targetValue = when {
+            theaterDark -> 0.82f
+            dimForVideo -> 0.64f
+            else -> 0.36f
+        },
+        animationSpec = tween(550),
+        label = "baseTintAlpha"
     )
     val videoScrim by animateFloatAsState(
         targetValue = when {
-            theaterDark -> 0.90f
-            dimForVideo -> 0.72f
-            else -> 0.28f
+            theaterDark -> 0.80f
+            dimForVideo -> 0.56f
+            else -> 0.22f
         },
         animationSpec = tween(550),
         label = "videoScrim"
@@ -156,91 +140,71 @@ fun LiquidMeshAuroraBackdrop(
         val w = size.width
         val h = size.height
 
+        // Subtle translucent base tint so PICO OS 6 native spatial glass stays genuinely translucent
         drawRect(
             brush = Brush.linearGradient(
                 colors = listOf(
-                    cDeep.copy(alpha = 0.88f),
-                    Color(0xFF070A14).copy(alpha = 0.84f),
-                    cDeep.copy(alpha = 0.86f)
+                    cDeep.copy(alpha = baseTintAlpha),
+                    Color(0xFF070A14).copy(alpha = (baseTintAlpha * 0.78f).coerceAtMost(0.84f)),
+                    cDeep.copy(alpha = (baseTintAlpha * 0.90f).coerceAtMost(0.86f))
                 ),
                 start = Offset(0f, 0f),
                 end = Offset(w, h)
             )
         )
 
-        val alphaScale = when {
-            theaterDark -> 0.14f
-            dimForVideo -> 0.36f
+        val washScale = when {
+            theaterDark -> 0.12f
+            dimForVideo -> 0.30f
             else -> 1f
         }
 
-        val x1 = w * (0.22f + 0.12f * sin(phase * 0.73f))
-        val y1 = h * (0.36f + 0.15f * cos(phase * 0.51f))
+        // Calm, stationary album-colored radial wash (single-focal-motion discipline: backdrop stays serene)
         drawCircle(
             brush = Brush.radialGradient(
-                colors = listOf(cPrimary.copy(alpha = 0.76f * alphaScale), cPrimary.copy(alpha = 0.30f * alphaScale), Color.Transparent),
-                center = Offset(x1, y1),
+                colors = listOf(
+                    cPrimary.copy(alpha = 0.28f * washScale),
+                    cPrimary.copy(alpha = 0.10f * washScale),
+                    Color.Transparent
+                ),
+                center = Offset(w * 0.24f, h * 0.40f),
                 radius = w * 0.54f
             ),
             radius = w * 0.54f,
-            center = Offset(x1, y1)
+            center = Offset(w * 0.24f, h * 0.40f)
         )
 
-        val x2 = w * (0.78f + 0.13f * cos(phase * 0.59f))
-        val y2 = h * (0.68f + 0.14f * sin(phase * 0.43f))
         drawCircle(
             brush = Brush.radialGradient(
-                colors = listOf(cSecondary.copy(alpha = 0.66f * alphaScale), cSecondary.copy(alpha = 0.22f * alphaScale), Color.Transparent),
-                center = Offset(x2, y2),
-                radius = w * 0.52f
+                colors = listOf(
+                    cSecondary.copy(alpha = 0.22f * washScale),
+                    cSecondary.copy(alpha = 0.08f * washScale),
+                    Color.Transparent
+                ),
+                center = Offset(w * 0.76f, h * 0.66f),
+                radius = w * 0.50f
             ),
-            radius = w * 0.52f,
-            center = Offset(x2, y2)
+            radius = w * 0.50f,
+            center = Offset(w * 0.76f, h * 0.66f)
         )
 
-        val x3 = w * (0.68f + 0.16f * sin(phase * 0.41f + 1.9f))
-        val y3 = h * (0.20f + 0.14f * cos(phase * 0.67f + 0.8f))
         drawCircle(
             brush = Brush.radialGradient(
-                colors = listOf(cTertiary.copy(alpha = 0.54f * alphaScale), cTertiary.copy(alpha = 0.14f * alphaScale), Color.Transparent),
-                center = Offset(x3, y3),
-                radius = w * 0.44f
+                colors = listOf(
+                    cTertiary.copy(alpha = 0.16f * washScale),
+                    Color.Transparent
+                ),
+                center = Offset(w * 0.70f, h * 0.22f),
+                radius = w * 0.42f
             ),
-            radius = w * 0.44f,
-            center = Offset(x3, y3)
+            radius = w * 0.42f,
+            center = Offset(w * 0.70f, h * 0.22f)
         )
-
-        val x4 = w * (0.30f + 0.10f * cos(phase * 0.87f + 2.5f))
-        val y4 = h * (0.74f + 0.11f * sin(phase * 0.77f + 1.2f))
-        drawCircle(
-            brush = Brush.radialGradient(
-                colors = listOf(cAccent.copy(alpha = 0.36f * alphaScale), Color.Transparent),
-                center = Offset(x4, y4),
-                radius = w * 0.36f
-            ),
-            radius = w * 0.36f,
-            center = Offset(x4, y4)
-        )
-
-        if (moteAlpha > 0.02f) {
-            for (i in 0 until 14) {
-                val seed = i * 1.73f
-                val mx = w * (0.08f + 0.84f * ((0.5f + 0.5f * sin(phase * (0.18f + (i % 4) * 0.05f) + seed))))
-                val my = h * (0.10f + 0.80f * ((0.5f + 0.5f * cos(phase * (0.15f + (i % 3) * 0.06f) + seed * 1.4f))))
-                val pulse = 0.35f + 0.65f * (0.5f + 0.5f * sin(phase * 1.1f + seed * 2.1f))
-                val r = (1.8f + (i % 3) * 1.1f) * density
-                drawCircle(
-                    color = Color.White.copy(alpha = 0.16f * pulse * moteAlpha),
-                    radius = r,
-                    center = Offset(mx, my)
-                )
-            }
-        }
 
         drawRect(
             brush = Brush.verticalGradient(
                 colors = listOf(
-                    Color.White.copy(alpha = if (theaterDark) 0.02f else 0.08f),
+                    Color.White.copy(alpha = if (theaterDark) 0.02f else 0.05f),
                     Color.Transparent,
                     Color.Black.copy(alpha = videoScrim)
                 )
@@ -250,8 +214,8 @@ fun LiquidMeshAuroraBackdrop(
 }
 
 /**
- * Apple Music / Spotify Canvas hybrid 3D floating album artwork stage.
- * Supports both ultra-sharp static artwork AND muted looping 1:1 cinema Motion Canvas video!
+ * Apple Music / visionOS 3D floating album artwork stage.
+ * Single-focal-motion discipline: steady Z-depth + subtle live-PCM beat scale & ambient halo glow.
  */
 @Composable
 fun SpatialAlbumStage(
@@ -260,91 +224,71 @@ fun SpatialAlbumStage(
     palette: AmbientPalette,
     isPlaying: Boolean,
     isInteractive: Boolean = true,
+    suppressZDepth: Boolean = false,
     motionEnabled: Boolean = false,
     motionStream: ResolvedVideoStream? = null,
     size: Dp = 304.dp,
     onTogglePlay: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val livingArtActive = motionEnabled && motionStream == null
-    val scale by animateFloatAsState(
-        targetValue = when {
-            isPlaying && livingArtActive -> 1.02f
-            isPlaying -> 1.0f
-            else -> 0.89f
-        },
-        animationSpec = spring(dampingRatio = 0.66f, stiffness = 210f),
+    val baseScale by animateFloatAsState(
+        targetValue = if (isPlaying) 1.0f else 0.90f,
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = 220f),
         label = "coverScale"
     )
     val floatDepth by animateDpAsState(
-        targetValue = if (isPlaying) (if (livingArtActive) 44.dp else 38.dp) else 10.dp,
-        animationSpec = spring(dampingRatio = 0.70f, stiffness = 175f),
+        targetValue = when {
+            suppressZDepth -> 0.dp
+            isPlaying -> 36.dp
+            else -> 10.dp
+        },
+        animationSpec = spring(dampingRatio = 0.74f, stiffness = 220f),
         label = "coverZ"
     )
 
-    // Frame-clock driven micro-motion: halts completely when paused or headset sleeps (0 idle wakeups!)
-    var animTimeSec by remember { mutableFloatStateOf(0f) }
-    LaunchedEffect(isPlaying, isInteractive, livingArtActive) {
-        if ((!isPlaying && !livingArtActive) || !isInteractive) return@LaunchedEffect
-        var lastNs = 0L
-        while (true) {
-            withFrameNanos { now ->
-                if (lastNs != 0L) {
-                    val dt = ((now - lastNs) / 1_000_000_000f).coerceIn(0f, 0.05f)
-                    val speed = if (isPlaying) 1.0f else 0.45f
-                    animTimeSec = (animTimeSec + dt * speed) % 3600f
-                }
-                lastNs = now
-            }
-        }
-    }
-
-    val motionAmp = if (livingArtActive) 1.9f else 1.0f
-    val breath = if (isPlaying || livingArtActive) 0.5f + 0.5f * sin(animTimeSec * (PI.toFloat() / 4.2f)) else 0f
-    val tiltPhase = animTimeSec * ((2.0 * PI).toFloat() / if (livingArtActive) 8.5f else 12f)
-    val glintCycle = (animTimeSec % if (livingArtActive) 5.5f else 9f) / if (livingArtActive) 5.5f else 9f
-    val glintPos = -0.8f + glintCycle * 3.4f
-
-    val rotY = if (isPlaying || livingArtActive) sin(tiltPhase) * 2.6f * motionAmp else 0f
-    val rotX = if (isPlaying || livingArtActive) cos(tiltPhase * 0.8f) * 1.6f * motionAmp else 0f
+    // Audio energy state read ONLY inside Canvas{} and graphicsLayer{} -> 0 recompositions!
+    val audioEnergyState = SpatialPlaybackStateBus.audioEnergy.collectAsState()
 
     val cPrimary by animateColorAsState(palette.primary, tween(950), label = "haloP")
     val cTertiary by animateColorAsState(palette.tertiary, tween(950), label = "haloT")
-    val cAccent by animateColorAsState(palette.accent, tween(950), label = "haloA")
 
-    val stageSize = size + 62.dp
+    val stageSize = size + 56.dp
 
     Box(
         modifier = modifier.size(stageSize),
         contentAlignment = Alignment.Center
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
-            val haloAlpha = if (isPlaying) 0.56f + breath * 0.18f else 0.24f
-            val rMain = this.size.minDimension * (0.48f + if (isPlaying) breath * 0.045f else 0f)
+            val audioEnergy = audioEnergyState.value
+            val energyBoost = if (isPlaying && audioEnergy.isLivePcm) {
+                (audioEnergy.bass * 0.14f + audioEnergy.beatPulse * 0.14f).coerceIn(0f, 0.26f)
+            } else 0f
+            val haloAlpha = (if (isPlaying) 0.42f + energyBoost else 0.18f).coerceAtMost(0.72f)
+            val rMain = this.size.minDimension * (0.46f + if (isPlaying) energyBoost * 0.08f else 0f)
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
                         cPrimary.copy(alpha = haloAlpha),
-                        cTertiary.copy(alpha = haloAlpha * 0.48f),
+                        cTertiary.copy(alpha = haloAlpha * 0.40f),
                         Color.Transparent
                     ),
-                    center = Offset(center.x, center.y + 18f),
+                    center = Offset(center.x, center.y + 16f),
                     radius = rMain
                 ),
                 radius = rMain,
-                center = Offset(center.x, center.y + 18f)
+                center = Offset(center.x, center.y + 16f)
             )
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        Color.Black.copy(alpha = if (isPlaying) 0.58f else 0.34f),
+                        Color.Black.copy(alpha = if (isPlaying) 0.46f else 0.26f),
                         Color.Transparent
                     ),
-                    center = Offset(center.x, center.y + 30f),
-                    radius = this.size.minDimension * 0.43f
+                    center = Offset(center.x, center.y + 26f),
+                    radius = this.size.minDimension * 0.42f
                 ),
-                radius = this.size.minDimension * 0.43f,
-                center = Offset(center.x, center.y + 30f)
+                radius = this.size.minDimension * 0.42f,
+                center = Offset(center.x, center.y + 26f)
             )
         }
 
@@ -353,15 +297,21 @@ fun SpatialAlbumStage(
                 .size(size)
                 .offset(z = floatDepth)
                 .graphicsLayer {
-                    scaleX = scale
-                    scaleY = scale
-                    rotationX = rotX
-                    rotationY = rotY
-                    cameraDistance = 18f * density
+                    val audioEnergy = audioEnergyState.value
+                    val beatScale = if (isPlaying && audioEnergy.isLivePcm) {
+                        (audioEnergy.beatPulse * 0.014f).coerceIn(0f, 0.015f)
+                    } else 0f
+                    val s = baseScale + beatScale
+                    scaleX = s
+                    scaleY = s
                 }
-                .clip(RoundedCornerShape(30.dp))
+                .clip(RoundedCornerShape(24.dp))
                 .auraHover()
-                .background(Color(0xFF121624))
+                .background(
+                    Brush.linearGradient(
+                        listOf(cPrimary.copy(alpha = 0.55f), cTertiary.copy(alpha = 0.38f), palette.deepBase)
+                    )
+                )
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -383,7 +333,13 @@ fun SpatialAlbumStage(
                         bitmap = img,
                         contentDescription = "Album Artwork",
                         contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                // Subtle 7% overscan cleanly crops thin black scan margins on classic CD covers
+                                scaleX = 1.07f
+                                scaleY = 1.07f
+                            }
                     )
                 } else {
                     Canvas(modifier = Modifier.fillMaxSize()) {
@@ -405,75 +361,19 @@ fun SpatialAlbumStage(
                     stream = motionStream,
                     isPlaying = isPlaying,
                     isInteractive = isInteractive,
-                    cornerRadiusDp = 30.dp,
+                    cornerRadiusDp = 24.dp,
                     modifier = Modifier.fillMaxSize()
                 )
             }
 
-            // Diagonal glass specular sheen + Spatial Living Art chromatic shimmer when no MV video source
+            // Subtle top specular highlight only (zero sweep glint, zero floating sparkles, zero border)
             Canvas(modifier = Modifier.fillMaxSize()) {
-                if ((isPlaying || livingArtActive) && glintPos in -0.5f..1.6f) {
-                    val x = this.size.width * glintPos
-                    val sheenAlpha = if (livingArtActive) 0.22f else 0.12f
-                    drawRect(
-                        brush = Brush.linearGradient(
-                            colors = listOf(Color.Transparent, Color.White.copy(alpha = sheenAlpha), Color.Transparent),
-                            start = Offset(x - this.size.width * 0.30f, 0f),
-                            end = Offset(x + this.size.width * 0.14f, this.size.height)
-                        )
-                    )
-                }
-                if (livingArtActive) {
-                    val orbX = this.size.width * (0.5f + 0.32f * sin(tiltPhase * 1.3f))
-                    val orbY = this.size.height * (0.38f + 0.26f * cos(tiltPhase * 0.9f))
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                cAccent.copy(alpha = 0.20f + breath * 0.10f),
-                                cPrimary.copy(alpha = 0.08f),
-                                Color.Transparent
-                            ),
-                            center = Offset(orbX, orbY),
-                            radius = this.size.width * 0.65f
-                        ),
-                        radius = this.size.width * 0.65f,
-                        center = Offset(orbX, orbY)
-                    )
-                    for (i in 0 until 8) {
-                        val seed = i * 1.91f
-                        val px = this.size.width * (0.12f + 0.76f * (0.5f + 0.5f * sin(animTimeSec * (0.35f + (i % 3) * 0.12f) + seed)))
-                        val py = this.size.height * (0.12f + 0.76f * (0.5f + 0.5f * cos(animTimeSec * (0.28f + (i % 4) * 0.10f) + seed * 1.3f)))
-                        val sparkle = 0.25f + 0.75f * (0.5f + 0.5f * sin(animTimeSec * 1.8f + seed * 2.1f))
-                        drawCircle(
-                            color = Color.White.copy(alpha = 0.26f * sparkle),
-                            radius = (1.6f + (i % 3) * 0.9f) * density,
-                            center = Offset(px, py)
-                        )
-                    }
-                }
                 drawRect(
                     brush = Brush.verticalGradient(
-                        colors = listOf(Color.White.copy(alpha = 0.10f), Color.Transparent, Color.Transparent)
+                        colors = listOf(Color.White.copy(alpha = 0.08f), Color.Transparent, Color.Transparent)
                     )
                 )
             }
-
-            // Precision frosted glass inner rim
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .border(
-                        width = 1.2.dp,
-                        brush = Brush.linearGradient(
-                            colors = listOf(
-                                Color.White.copy(alpha = 0.46f),
-                                cAccent.copy(alpha = 0.22f),
-                                Color.White.copy(alpha = 0.12f)
-                            )
-                        ),
-                        shape = RoundedCornerShape(30.dp)
-                    )
-            )
         }
     }
 }
@@ -637,9 +537,9 @@ internal fun CanvasMotionCoverOverlay(
 @Composable
 fun GlassCircleButton(
     onClick: () -> Unit,
-    size: Dp = 46.dp,
-    containerColor: Color = Color.White.copy(alpha = 0.11f),
-    borderColor: Color = Color.White.copy(alpha = 0.20f),
+    size: Dp = 44.dp,
+    containerColor: Color = Color.White.copy(alpha = 0.10f),
+    borderColor: Color = Color.Transparent,
     elevationZ: Dp = 0.dp,
     enabled: Boolean = true,
     modifier: Modifier = Modifier,
@@ -664,7 +564,7 @@ fun GlassCircleButton(
             .clip(CircleShape)
             .then(if (enabled) Modifier.auraHover() else Modifier)
             .background(containerColor)
-            .border(1.dp, borderColor, CircleShape)
+            .then(if (borderColor != Color.Transparent) Modifier.border(1.dp, borderColor, CircleShape) else Modifier)
             .clickable(
                 enabled = enabled,
                 interactionSource = interactionSource,
@@ -754,6 +654,8 @@ enum class AuraIconKind {
     DetachLyrics,
     MoonDim,
     KeySettings,
+    Soundstage,
+    Companion,
 }
 
 @Composable
@@ -1047,6 +949,20 @@ fun AuraIcon(
                 drawLine(tint, Offset(w * 0.54f, h * 0.50f), Offset(w * 0.84f, h * 0.50f), sw, StrokeCap.Round)
                 drawLine(tint, Offset(w * 0.70f, h * 0.50f), Offset(w * 0.70f, h * 0.66f), sw, StrokeCap.Round)
                 drawLine(tint, Offset(w * 0.82f, h * 0.50f), Offset(w * 0.82f, h * 0.62f), sw, StrokeCap.Round)
+            }
+
+            AuraIconKind.Soundstage -> {
+                // Concentric spatial soundstage acoustic arcs around listener dot
+                drawCircle(tint, radius = w * 0.10f, center = Offset(w * 0.50f, h * 0.56f))
+                drawArc(tint, 210f, 120f, false, Offset(w * 0.28f, h * 0.34f), Size(w * 0.44f, h * 0.44f), style = stroke)
+                drawArc(tint.copy(alpha = 0.72f), 205f, 130f, false, Offset(w * 0.12f, h * 0.18f), Size(w * 0.76f, h * 0.76f), style = stroke)
+                drawLine(tint.copy(alpha = 0.55f), Offset(w * 0.26f, h * 0.82f), Offset(w * 0.74f, h * 0.82f), sw, StrokeCap.Round)
+            }
+
+            AuraIconKind.Companion -> {
+                // Dual-window Space Companion icon (Mini Cover + Floating Lyrics bar)
+                drawRoundRect(tint, Offset(w * 0.14f, h * 0.16f), Size(w * 0.72f, h * 0.24f), CornerRadius(w * 0.08f), style = stroke)
+                drawRoundRect(tint, Offset(w * 0.28f, h * 0.48f), Size(w * 0.44f, h * 0.38f), CornerRadius(w * 0.10f), style = stroke)
             }
         }
     }

@@ -26,8 +26,8 @@ android {
         applicationId = "com.taka.auravinyl"
         minSdk = 35
         targetSdk = 35
-        versionCode = 10
-        versionName = "1.0.0"
+        versionCode = 12
+        versionName = "1.2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters.add("arm64-v8a") }
@@ -55,12 +55,17 @@ android {
         .replace("\\", "\\\\")
         .replace("\"", "\\\"")
 
+    val debugExperimentalSources = localProp("aura.experimentalSources", "AURA_EXPERIMENTAL_SOURCES")
+        .equals("true", ignoreCase = true)
+
     buildTypes {
         debug {
             buildConfigField("String", "DEFAULT_SPOTIFY_CLIENT_ID", "\"$debugSpotifyClientId\"")
+            buildConfigField("boolean", "ENABLE_EXPERIMENTAL_SOURCES", debugExperimentalSources.toString())
         }
         release {
             buildConfigField("String", "DEFAULT_SPOTIFY_CLIENT_ID", "\"\"")
+            buildConfigField("boolean", "ENABLE_EXPERIMENTAL_SOURCES", "false")
             isMinifyEnabled = false
             if (hasLocalReleaseSigning) {
                 signingConfig = signingConfigs.getByName("release")

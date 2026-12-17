@@ -153,7 +153,7 @@ class MediaBridge(private val appContext: Context) {
 
     private var activeControllers: List<MediaController> = emptyList()
     private var currentController: MediaController? = null
-    private var preferredPackage: String? = "com.spotify.music"
+    private var preferredPackage: String? = null
     private var lastArtworkHash: Int = 0
     private var cachedPalette: AmbientPalette = AmbientPalette()
     private var spotifyBrowser: MediaBrowser? = null
@@ -548,13 +548,32 @@ class MediaBridge(private val appContext: Context) {
         return interactive
     }
 
+    fun isPackageInstalled(packageName: String): Boolean =
+        runCatching { appContext.packageManager.getLaunchIntentForPackage(packageName) != null }
+            .getOrDefault(false)
+
+    /**
+     * If `packageName` already has an active MediaSession, takes control of it immediately;
+     * otherwise launches the app so the user can start playback and return to Aura.
+     * Returns true if an active session was attached right away.
+     */
+    fun openOrControl(packageName: String): Boolean {
+        refreshSessions()
+        val hasSession = activeControllers.any { it.packageName == packageName }
+        preferredPackage = packageName
+        if (hasSession) {
+            selectSource(packageName)
+            return true
+        }
+        openSourceApp(packageName)
+        return false
+    }
+
     fun openSourceApp(packageName: String = _state.value.packageName.ifBlank { "com.spotify.music" }) {
         val pm = appContext.packageManager
-        val intent = pm.getLaunchIntentForPackage(packageName)
-            ?: pm.getLaunchIntentForPackage("com.spotify.music")
-            ?: return
+        val intent = pm.getLaunchIntentForPackage(packageName) ?: return
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        appContext.startActivity(intent)
+        runCatching { appContext.startActivity(intent) }
     }
 
     fun openNotificationListenerSettings() {
@@ -704,20 +723,15 @@ class MediaBridge(private val appContext: Context) {
 
     private fun pickBestController(controllers: List<MediaController>): MediaController? {
         if (controllers.isEmpty()) return null
-        val playingPreferred = preferredPackage?.let { pkg ->
-            controllers.firstOrNull {
-                it.packageName == pkg && it.playbackState?.state == PlaybackState.STATE_PLAYING
-            }
-        }
-        if (playingPreferred != null) return playingPreferred
-        val anyPlaying = controllers.firstOrNull {
-            it.playbackState?.state == PlaybackState.STATE_PLAYING
-        }
-        if (anyPlaying != null) return anyPlaying
+        // Priority: 1. User-selected package -> 2. Currently playing session -> 3. Spotify -> 4. Any other
         val preferred = preferredPackage?.let { pkg ->
             controllers.firstOrNull { it.packageName == pkg }
         }
         if (preferred != null) return preferred
+        val anyPlaying = controllers.firstOrNull {
+            it.playbackState?.state == PlaybackState.STATE_PLAYING
+        }
+        if (anyPlaying != null) return anyPlaying
         return controllers.firstOrNull { it.packageName == "com.spotify.music" }
             ?: controllers.firstOrNull()
     }
@@ -942,6 +956,14 @@ class MediaBridge(private val appContext: Context) {
                 tertiary = Color(0xFF38BDF8),
                 accent = Color(0xFF86EFAC),
                 deepBase = Color(0xFF071A14)
+            )
+        pkg.contains("luna.music", ignoreCase = true) ->
+            AmbientPalette(
+                primary = Color(0xFF06B6D4),
+                secondary = Color(0xFF0284C7),
+                tertiary = Color(0xFF34D399),
+                accent = Color(0xFF67E8F9),
+                deepBase = Color(0xFF071920)
             )
         else ->
             AmbientPalette(

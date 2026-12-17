@@ -24,6 +24,11 @@ object DebugBridge {
     var onToggleFloatingLyrics: (() -> Unit)? = null
     var onToggleCinemaDim: (() -> Unit)? = null
     var onOpenByokDialog: ((Boolean) -> Unit)? = null
+    var onOpenSanctuaryDialog: ((Boolean) -> Unit)? = null
+    var onSetSoundstage: ((Int) -> Unit)? = null
+    var onSetAmbientScene: ((Int) -> Unit)? = null
+    var onEnterCompanion: ((Boolean) -> Unit)? = null
+    var onPlayQuickIndex: ((Int) -> Unit)? = null
     var onDumpState: (() -> String)? = null
 
     fun attachView(view: View) = Unit
