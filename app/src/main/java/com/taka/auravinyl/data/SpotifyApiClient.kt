@@ -71,7 +71,7 @@ sealed class SpotifyConnectResult {
 object SpotifyApiClient {
     private const val TAG = "AuraSpotifyApi"
     val DEFAULT_CLIENT_ID: String get() = BuildConfig.DEFAULT_SPOTIFY_CLIENT_ID
-    const val REDIRECT_URI = "auradrift://callback"
+    const val REDIRECT_URI = "auramusic://callback"
     private const val PREFS_NAME = "aura_spotify_auth"
     private const val KEY_CUSTOM_CLIENT_ID = "custom_client_id"
 

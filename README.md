@@ -2,7 +2,7 @@
 
 # 星弦 · Aura
 
-**PICO 空间音乐播放器 · 2.0.13**　[下载与更新说明](https://github.com/yyc993513904-create/aura---music/releases/tag/v2.0.13)
+**PICO 空间音乐播放器 · 2.0.13 · Vibe Lab 构建分支**　[下载与更新说明](https://github.com/yyc993513904-create/aura---music/releases/tag/v2.0.13)
 
 [前言](#前言) · [关于星弦](#关于星弦) · [听第一首歌](#听第一首歌) · [音乐从哪里来](#音乐从哪里来) · [安装与版本](#安装与版本) · [从源码构建](#从源码构建) · [许可](#许可)
 
@@ -88,25 +88,17 @@
 
 ## 安装与版本
 
-星弦面向支持 PICO Spatial SDK 的 PICO OS 6 设备，需要 ARM64 和 Android API 35 或更高版本。请在 [Releases](https://github.com/yyc993513904-create/aura---music/releases) 核对版本和安装包。首页的《LONG SEASON》入口从 2.0.13 开始提供。自行构建时，请先确认所用源码的版本。
+本分支供中国大陆 PICO Vibe Lab 构建。星弦 · Aura 2.0.13 延续原 Aura Music 的应用标识 `com.taka.auravinyl`，版本码从 13 升至 14。已从 Vibe Lab 安装 Aura Music 的用户请通过原渠道更新。需支持 PICO Spatial SDK 的 PICO OS 6 设备、ARM64 和 Android API 35。
 
-- **从 Aura Drift 2.0.11 或星弦 2.0.12 升级**　星弦 2.0.13 沿用应用标识 `com.taka.aurora.drift`，签名一致时可覆盖更新。自行构建的签名通常不同，请保留旧版和数据。
-- **已安装 [Aura Music 1.2.1 参赛版](https://github.com/yyc993513904-create/aura---music/tree/v1.2.1)**　参赛版与星弦使用不同的应用标识，可同时安装，设置彼此独立。
+[GitHub Releases](https://github.com/yyc993513904-create/aura---music/releases/tag/v2.0.13) 的安装包使用独立标识 `com.taka.aurora.drift`。两个渠道的应用可以同时安装，数据和权限相互独立。
 
 ## 从源码构建
 
-准备 JDK 17、Android SDK 35、Build Tools 35.0.0、Android NDK r27c（27.2.12479018）和 Bun。将 `JAVA_HOME`、`ANDROID_HOME` 和 `ANDROID_NDK_HOME` 指向本机对应目录。首次构建需要下载 Gradle 和 PICO SDK 等依赖。
+准备 JDK 17、Android SDK 35 和 Build Tools 35.0.0。首次构建需要下载 Gradle 和 PICO SDK 等依赖。运行 `./gradlew :app:assembleRelease` 即可生成发布包。未提供签名配置时，生成的 APK 需要由发行渠道签名。仓库不含签名密钥或个人配置。
 
-在 macOS 上进入项目根目录，依次运行以下命令。
+本分支随附从本提交的 `cpp/TideKernel.cpp` 构建的 ARM64 渲染库，平台构建无需安装 Bun。若修改原生代码，请将 `ANDROID_NDK_HOME` 指向 NDK r27c（27.2.12479018），运行 `bun tools/build-native.ts` 重新生成 `app/src/main/jniLibs/arm64-v8a/libtide90.so`。
 
-```sh
-bun tools/build-native.ts
-./gradlew :app:assembleDebug
-```
-
-第一条命令从 `cpp` 生成 ARM64 渲染库。每次修改 C++ 源码后，请先重新生成渲染库。第二条命令生成 `app/build/outputs/apk/debug/app-debug.apk`，此构建已关闭可调试标记。
-
-公开分发前，请单独配置并妥善保管长期签名密钥。源码不包含签名密钥、个人账号或本机配置。
+本版渲染库 SHA-256 为 `65a66a1e87485aa1186b49938fc3599a05a302d79ef78694ab9f6f41d3c380fb`。
 
 ## 许可
 

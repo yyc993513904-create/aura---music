@@ -15,7 +15,7 @@ import java.util.Arrays;
 
 /** Playback capture scoped exclusively to the selected player's validated UID. */
 public final class CloudService extends Service {
-    private static final String CHANNEL = "aura.cloud.playback", STOP = "com.taka.aurora.drift.STOP_CLOUD";
+    private static final String CHANNEL = "aura.cloud.playback", STOP = "com.taka.auravinyl.STOP_CLOUD";
     private static final int NOTIFICATION = 7315;
     private final Handler main = new Handler(Looper.getMainLooper());
     private Capture capture;

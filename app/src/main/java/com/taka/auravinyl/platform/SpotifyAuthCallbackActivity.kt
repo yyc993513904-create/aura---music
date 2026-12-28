@@ -6,7 +6,7 @@ import android.os.Bundle
 import com.taka.auravinyl.data.SpotifyApiClient
 
 /**
- * Lightweight translucent callback receiver for Spotify PKCE OAuth (`auradrift://callback`).
+ * Lightweight translucent callback receiver for Spotify PKCE OAuth (`auramusic://callback`).
  * Exchanges the authorization code in SpotifyApiClient and brings the PICO spatial window back to front
  * without disturbing PICO's SpatialLaunchActivity lifecycle.
  */
@@ -14,7 +14,7 @@ class SpotifyAuthCallbackActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val uri = intent?.data
-        if (uri != null && uri.scheme == "auradrift" && uri.host == "callback") {
+        if (uri != null && uri.scheme == "auramusic" && uri.host == "callback") {
             SpotifyApiClient.handleCallbackUri(applicationContext, uri)
         }
         val back = packageManager.getLaunchIntentForPackage(packageName)

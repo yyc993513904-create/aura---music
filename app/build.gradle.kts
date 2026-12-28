@@ -23,7 +23,7 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.taka.aurora.drift"
+        applicationId = "com.taka.auravinyl"
         minSdk = 35
         targetSdk = 35
         versionCode = 14
