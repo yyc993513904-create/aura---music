@@ -139,6 +139,7 @@ fun SpatialVideoTheater(
             .build()
     }
 
+    val notifyStarted by androidx.compose.runtime.rememberUpdatedState(onPlaybackStarted)
     DisposableEffect(exoPlayer) {
         val listener = object : Player.Listener {
             override fun onVideoSizeChanged(videoSize: VideoSize) {
@@ -154,7 +155,7 @@ fun SpatialVideoTheater(
                     Player.STATE_READY -> {
                         if (!isPrepared) {
                             isPrepared = true
-                            onPlaybackStarted()
+                            notifyStarted()
                         }
                         val dur = exoPlayer.duration
                         if (dur > 0 && dur != C.TIME_UNSET) durationMs = dur
@@ -171,8 +172,8 @@ fun SpatialVideoTheater(
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                Log.w("AuraVideo", "ExoPlayer error code=${error.errorCode} msg=${error.message} cause=${error.cause?.message}")
-                playerError = "该高清源加载受限，请点重试或换右侧其他 MV"
+                Log.w("AuraVideo", "ExoPlayer error code=${error.errorCode}")
+                playerError = "视频加载失败，请重试或选择其他版本"
                 isPrepared = false
                 isPlaying = false
                 showHud = true
@@ -240,7 +241,7 @@ fun SpatialVideoTheater(
             exoPlayer.playWhenReady = true
             exoPlayer.prepare()
         }.onFailure { e ->
-            Log.w("AuraVideo", "ExoPlayer prepare failed", e)
+            Log.w("AuraVideo", "ExoPlayer prepare failed")
             playerError = "视频流初始化失败，请切换备选源"
         }
     }
@@ -338,7 +339,7 @@ fun SpatialVideoTheater(
                     )
                     Spacer(Modifier.height(14.dp))
                     Text(
-                        text = if (isLoadingStream) "正在解析超清 MV 流..." else "缓冲 ${stream?.qualityLabel ?: "高清"} 画质中...",
+                        text = if (isLoadingStream) "正在连接视频…" else "缓冲 ${stream?.qualityLabel ?: "高清"} 画质中...",
                         color = Color.White.copy(alpha = 0.90f),
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Normal

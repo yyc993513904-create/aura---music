@@ -11,6 +11,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -69,7 +71,7 @@ sealed class SpotifyConnectResult {
 object SpotifyApiClient {
     private const val TAG = "AuraSpotifyApi"
     val DEFAULT_CLIENT_ID: String get() = BuildConfig.DEFAULT_SPOTIFY_CLIENT_ID
-    const val REDIRECT_URI = "auramusic://callback"
+    const val REDIRECT_URI = "auradrift://callback"
     private const val PREFS_NAME = "aura_spotify_auth"
     private const val KEY_CUSTOM_CLIENT_ID = "custom_client_id"
 
@@ -197,7 +199,7 @@ object SpotifyApiClient {
         val appCtx = context.applicationContext
         val error = uri.getQueryParameter("error")
         if (!error.isNullOrBlank()) {
-            Log.w(TAG, "OAuth callback error=$error")
+            Log.w(TAG, "OAuth callback failed")
             _state.value = _state.value.copy(
                 isAuthenticating = false,
                 lastError = if (error == "access_denied") "已取消 Spotify 授权" else "授权失败：$error"
@@ -284,7 +286,7 @@ object SpotifyApiClient {
         }
         val resp = postForm("https://accounts.spotify.com/api/token", body)
         if (resp == null || resp.code !in 200..299) {
-            Log.e(TAG, "Token exchange failed code=${resp?.code} body=${resp?.body?.take(240)}")
+            Log.e(TAG, "Token exchange failed code=${resp?.code}")
             _state.value = _state.value.copy(
                 isAuthenticating = false,
                 lastError = "换取 Spotify 令牌失败 (${resp?.code ?: "网络错误"})"
@@ -480,11 +482,11 @@ object SpotifyApiClient {
             resp = apiRequest("GET", "https://api.spotify.com/v1/me/tracks/contains?ids=${enc(cleanId)}", token)
         }
         if (resp == null || resp.code !in 200..299) {
-            Log.w(TAG, "checkTrackSaved($cleanId) failed code=${resp?.code} body=${resp?.body?.take(120)}")
+            Log.w(TAG, "checkTrackSaved failed code=${resp?.code}")
             return@withContext null
         }
         val saved = runCatching { JSONArray(resp.body).optBoolean(0) }.getOrNull()
-        Log.i(TAG, "checkTrackSaved($cleanId) -> $saved")
+        Log.i(TAG, "checkTrackSaved done")
         saved
     }
 
@@ -501,7 +503,7 @@ object SpotifyApiClient {
             resp = apiRequest(method, "https://api.spotify.com/v1/me/tracks?ids=${enc(cleanId)}", token, "")
         }
         val ok = resp != null && resp.code in 200..299
-        Log.i(TAG, "setTrackSaved($cleanId, save=$save) code=${resp?.code} ok=$ok")
+        Log.i(TAG, "setTrackSaved code=${resp?.code} ok=$ok")
         if (ok) {
             val curTotal = _state.value.likedTotal
             if (curTotal > 0) {
@@ -519,11 +521,11 @@ object SpotifyApiClient {
         // Spotify 2026 Web API uses /playlists/{id}/items (returns 403 on legacy /tracks)
         var resp = apiRequest("GET", "https://api.spotify.com/v1/playlists/$playlistId/items?limit=$limit&offset=$offset", token)
         if (resp == null || resp.code !in 200..299) {
-            Log.w(TAG, "fetchPlaylistTracks($playlistId, offset=$offset) /items code=${resp?.code}, trying /tracks")
+            Log.w(TAG, "fetchPlaylistTracks(offset=$offset) /items code=${resp?.code}, trying /tracks")
             resp = apiRequest("GET", "https://api.spotify.com/v1/playlists/$playlistId/tracks?limit=$limit&offset=$offset", token)
         }
         if (resp == null || resp.code !in 200..299) {
-            Log.w(TAG, "fetchPlaylistTracks($playlistId, offset=$offset) failed code=${resp?.code}")
+            Log.w(TAG, "fetchPlaylistTracks(offset=$offset) failed code=${resp?.code}")
             return PlaylistTrackPage(0, 0, emptyList())
         }
         val list = mutableListOf<CatalogTrack>()
@@ -562,7 +564,7 @@ object SpotifyApiClient {
         val url = "https://api.spotify.com/v1/search?q=${enc(clean)}&type=track&limit=$limit&offset=$offset"
         val resp = apiRequest("GET", url, token) ?: return emptyList()
         if (resp.code !in 200..299) {
-            Log.w(TAG, "Spotify search(offset=$offset) failed code=${resp.code} body=${resp.body.take(160)}")
+            Log.w(TAG, "Spotify search(offset=$offset) failed code=${resp.code}")
             return emptyList()
         }
         val list = mutableListOf<CatalogTrack>()
@@ -584,6 +586,7 @@ object SpotifyApiClient {
         offsetUri: String? = null,
     ): SpotifyConnectResult = withContext(Dispatchers.IO) {
         val token = getValidAccessToken(context) ?: return@withContext SpotifyConnectResult.Unauthenticated
+        currentCoroutineContext().ensureActive()
         val deviceId = pickPreferredDeviceId(token) ?: return@withContext SpotifyConnectResult.NoActiveDevice
 
         val payload = JSONObject().apply {
@@ -600,10 +603,12 @@ object SpotifyApiClient {
         }
 
         val url = "https://api.spotify.com/v1/me/player/play?device_id=${enc(deviceId)}"
+        // Device discovery is blocking. A newer selection may have cancelled us during that call.
+        currentCoroutineContext().ensureActive()
         val resp = apiRequest("PUT", url, token, payload.toString())
             ?: return@withContext SpotifyConnectResult.Error("网络连接失败")
 
-        Log.i(TAG, "Spotify Connect PLAY device=$deviceId code=${resp.code}")
+        Log.i(TAG, "Spotify Connect PLAY code=${resp.code}")
         when {
             resp.code in 200..299 -> SpotifyConnectResult.Success
             resp.code == 404 || resp.body.contains("NO_ACTIVE_DEVICE", ignoreCase = true) ->
@@ -633,46 +638,43 @@ object SpotifyApiClient {
         }
 
     /**
-     * Only target this headset's own Spotify client (or an active smartphone/headset session).
-     * Never hijack an idle Mac/PC desktop speaker unexpectedly; return null so caller wakes local Spotify.
+     * Only use Connect for an unambiguous PICO target. For generic Android names,
+     * use the local Spotify session instead of guessing among phones and tablets.
      */
     private fun pickPreferredDeviceId(token: String): String? {
         val resp = apiRequest("GET", "https://api.spotify.com/v1/me/player/devices", token)
         if (resp == null || resp.code !in 200..299) {
-            Log.w(TAG, "Spotify devices HTTP failed code=${resp?.code} body=${resp?.body?.take(200)}")
+            Log.w(TAG, "Spotify devices HTTP failed code=${resp?.code}")
             return null
         }
         val devices = runCatching {
             JSONObject(resp.body).optJSONArray("devices") ?: JSONArray()
         }.getOrNull() ?: return null
 
-        var activeHeadsetId: String? = null
         var headsetId: String? = null
 
-        val debugList = mutableListOf<String>()
         for (i in 0 until devices.length()) {
             val d = devices.optJSONObject(i) ?: continue
-            val id = d.optString("id").takeIf { it.isNotBlank() } ?: continue
+            val id = d.optString("id").takeIf { it.isNotBlank() && it != "null" } ?: continue
             val name = d.optString("name").lowercase()
             val type = d.optString("type").lowercase()
-            val isActive = d.optBoolean("is_active", false)
             val isRestricted = d.optBoolean("is_restricted", false)
-            debugList.add("$name($type,active=$isActive,rest=$isRestricted)")
             if (isRestricted) continue
             val isRemoteDesktopOrPhone = name.contains("macbook") || name.contains("imac") ||
                 name.contains("iphone") || name.contains("ipad") ||
                 name.contains("windows") || type == "computer" || type == "tv" || type == "speaker"
-            val isHeadsetOrAndroid = !isRemoteDesktopOrPhone && (
-                name.contains("pico") || name.contains("b3110") || name.contains("swan") ||
-                    name.contains("android") || type == "smartphone" || type == "tablet" || type == "unknown"
-                )
-            if (isHeadsetOrAndroid) {
-                if (isActive && activeHeadsetId == null) activeHeadsetId = id
-                if (headsetId == null) headsetId = id
-            }
+            if (isRemoteDesktopOrPhone || !isHeadsetName(name)) continue
+            if (headsetId != null && headsetId != id) return null
+            headsetId = id
         }
-        Log.i(TAG, "Spotify devices: $debugList -> picked=${activeHeadsetId ?: headsetId}")
-        return activeHeadsetId ?: headsetId
+        Log.i(TAG, "Spotify device discovery complete")
+        return headsetId
+    }
+
+    private fun isHeadsetName(name: String): Boolean {
+        val normalized = name.trim()
+        return normalized == "b3110" || normalized == "swan" ||
+            Regex("""^pico(?:$|[ _-]*(?:[0-9]|swan|neo|g[0-9]|os|vr|space|headset|b3110))""").containsMatchIn(normalized)
     }
 
     private fun fetchUserProfile(token: String): SpotifyUserProfile? {
@@ -694,7 +696,7 @@ object SpotifyApiClient {
     private fun fetchUserPlaylists(token: String): List<SpotifyUserPlaylist> {
         val resp = apiRequest("GET", "https://api.spotify.com/v1/me/playlists?limit=40", token) ?: return emptyList()
         if (resp.code !in 200..299) {
-            Log.w(TAG, "fetchUserPlaylists failed code=${resp.code} body=${resp.body.take(180)}")
+            Log.w(TAG, "fetchUserPlaylists failed code=${resp.code}")
             return emptyList()
         }
         val list = mutableListOf<SpotifyUserPlaylist>()
@@ -741,7 +743,7 @@ object SpotifyApiClient {
         val resp = apiRequest("GET", "https://api.spotify.com/v1/me/tracks?limit=$limit&offset=$offset", token)
             ?: return 0 to emptyList()
         if (resp.code !in 200..299) {
-            Log.w(TAG, "fetchLikedSongs(offset=$offset) failed code=${resp.code} body=${resp.body.take(180)}")
+            Log.w(TAG, "fetchLikedSongs(offset=$offset) failed code=${resp.code}")
             return 0 to emptyList()
         }
         var total = 0
@@ -878,7 +880,7 @@ object SpotifyApiClient {
                 conn.disconnect()
             }
         }.onFailure { e ->
-            Log.w(TAG, "apiRequest($method $urlStr) error: ${e.message}")
+            Log.w(TAG, "apiRequest($method) failed")
         }.getOrNull()
     }
 
@@ -901,7 +903,7 @@ object SpotifyApiClient {
                 conn.disconnect()
             }
         }.onFailure { e ->
-            Log.w(TAG, "postForm error: ${e.message}")
+            Log.w(TAG, "postForm failed")
         }.getOrNull()
     }
 

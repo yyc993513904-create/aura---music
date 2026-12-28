@@ -32,6 +32,7 @@ import com.pico.spatial.ui.design.Slider
 import com.pico.spatial.ui.design.SliderDefaults
 import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.foundation.layout.offset
+import com.taka.auravinyl.data.LightfieldIntensity
 import com.taka.auravinyl.media.AmbientScene
 import com.taka.auravinyl.media.AmbientSoundscapeState
 import com.taka.auravinyl.media.SpatialSoundstageMode
@@ -46,12 +47,14 @@ fun SpatialSoundSanctuaryOverlay(
     soundstageMode: SpatialSoundstageMode,
     isDirectAudioActive: Boolean,
     isCinemaDimmed: Boolean,
+    lightfieldIntensity: LightfieldIntensity = LightfieldIntensity.STANDARD,
     ambientState: AmbientSoundscapeState,
     accentColor: Color,
     onSelectSoundstage: (SpatialSoundstageMode) -> Unit,
     onSelectAmbientScene: (AmbientScene) -> Unit,
     onAmbientVolumeChange: (Float) -> Unit,
     onToggleCinemaDim: () -> Unit,
+    onSelectLightfieldIntensity: (LightfieldIntensity) -> Unit = {},
     onStartFocusCompanion: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -328,14 +331,14 @@ fun SpatialSoundSanctuaryOverlay(
                         )
                         Column {
                             Text(
-                                text = "沉浸暗场",
+                                text = "全房光影",
                                 color = if (isCinemaDimmed) Color(0xFF0A0D16) else Color.White,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Normal,
                                 maxLines = 1
                             )
                             Text(
-                                text = "独占沉浸，会隐藏其他应用",
+                                text = "居中放大封面 · 48 段光丝 · 全房流动光场",
                                 color = if (isCinemaDimmed) Color(0xFF0A0D16).copy(alpha = 0.64f) else Color.White.copy(alpha = 0.56f),
                                 fontSize = 11.sp,
                                 maxLines = 1,
@@ -390,6 +393,42 @@ fun SpatialSoundSanctuaryOverlay(
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Normal
                     )
+                }
+            }
+
+            // 3-level room lightfield intensity selector (微光 / 标准 / 浓郁)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "光影浓度",
+                    color = Color.White.copy(alpha = 0.64f),
+                    fontSize = 11.sp,
+                    modifier = Modifier.padding(end = 4.dp)
+                )
+                LightfieldIntensity.entries.forEach { level ->
+                    val selected = level == lightfieldIntensity
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(100.dp))
+                            .auraHover()
+                            .background(
+                                if (selected) Color.White.copy(alpha = 0.90f)
+                                else Color.White.copy(alpha = 0.08f)
+                            )
+                            .clickable { onSelectLightfieldIntensity(level) }
+                            .padding(vertical = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = level.shortLabel,
+                            color = if (selected) Color(0xFF0A0D16) else Color.White.copy(alpha = 0.78f),
+                            fontSize = 11.sp
+                        )
+                    }
                 }
             }
         }

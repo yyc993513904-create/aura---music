@@ -33,6 +33,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 data class DirectPlayerState(
@@ -70,10 +71,20 @@ class SpatialAudioEngine(
 
     private val spatialProcessor = SpatialAudioProcessor()
     private var exoPlayer: ExoPlayer? = null
+    private val _ownedSession = MutableStateFlow(0)
+    val ownedSession: StateFlow<Int> = _ownedSession.asStateFlow()
     private var loadJob: Job? = null
     private var tickerJob: Job? = null
     private var usingPreviewFallback = false
     private var consecutiveErrorCount = 0
+    private var preparedBundle: List<CatalogTrack> = emptyList()
+
+    // Called on the player thread, independently of the 220 ms desktop ticker.
+    internal fun lyricPositionMs(): Long {
+        val current = _state.value
+        if (!current.isActive || current.isLoading || current.error != null) return -1L
+        return exoPlayer?.currentPosition?.coerceAtLeast(0L) ?: current.positionMs
+    }
 
     fun setSoundstageMode(mode: SpatialSoundstageMode) {
         spatialProcessor.mode = mode
@@ -81,7 +92,12 @@ class SpatialAudioEngine(
     }
 
     fun playTrack(track: CatalogTrack, queue: List<CatalogTrack> = listOf(track)) {
-        val list = if (queue.any { it.id == track.id }) queue else listOf(track) + queue
+        // A discovery result may mix full local songs, eligible previews and unavailable titles.
+        // Keep the actual transport queue playable for automatic, manual and journey skips alike.
+        val playable = if (SourcePolicy.experimentalEnabled) queue else queue.filter {
+            !it.localUri.isNullOrBlank() || !it.previewUrl.isNullOrBlank()
+        }
+        val list = if (playable.any { it.id == track.id }) playable else listOf(track) + playable
         val idx = list.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
         loadAndStart(track, list, idx)
     }
@@ -119,7 +135,9 @@ class SpatialAudioEngine(
             loadAndStart(track, cur.queue, cur.queueIndex)
             return
         }
-        scope.launch(Dispatchers.Main) {
+        scope.launch(Dispatchers.Main.immediate) {
+            if (p !== exoPlayer || !_state.value.isActive ||
+                _state.value.currentTrack?.id != cur.currentTrack?.id) return@launch
             if (cur.isPlaying) {
                 runCatching { p.pause() }
                 _state.value = _state.value.copy(isPlaying = false)
@@ -147,7 +165,10 @@ class SpatialAudioEngine(
     }
 
     fun pause() {
-        scope.launch(Dispatchers.Main) {
+        val previous = exoPlayer
+        val trackId = _state.value.currentTrack?.id
+        scope.launch(Dispatchers.Main.immediate) {
+            if (previous !== exoPlayer || !_state.value.isActive || _state.value.currentTrack?.id != trackId) return@launch
             exoPlayer?.let { p ->
                 if (runCatching { p.isPlaying }.getOrDefault(false)) {
                     runCatching { p.pause() }
@@ -161,7 +182,9 @@ class SpatialAudioEngine(
     fun seekTo(ms: Long) {
         val p = exoPlayer ?: return
         val clamped = ms.coerceIn(0L, _state.value.durationMs.coerceAtLeast(1L))
-        scope.launch(Dispatchers.Main) {
+        val trackId = _state.value.currentTrack?.id
+        scope.launch(Dispatchers.Main.immediate) {
+            if (p !== exoPlayer || !_state.value.isActive || _state.value.currentTrack?.id != trackId) return@launch
             runCatching { p.seekTo(clamped) }
             _state.value = _state.value.copy(positionMs = clamped)
         }
@@ -217,8 +240,30 @@ class SpatialAudioEngine(
             .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
             .build()
 
+        _ownedSession.value = player.audioSessionId
         player.addListener(object : Player.Listener {
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                val list = preparedBundle
+                val index = player.currentMediaItemIndex
+                val track = list.getOrNull(index) ?: return
+                val current = _state.value
+                if (exoPlayer !== player || !current.isActive || current.queue != list ||
+                    track.id != mediaItem?.mediaId || current.queueIndex == index) return
+                _state.value = current.copy(currentTrack = track, queueIndex = index, positionMs = 0L,
+                    durationMs = track.durationMs, artwork = RemoteImageCache.get(track.artworkUrl),
+                    isLoading = player.playbackState != Player.STATE_READY, error = null)
+                scope.launch {
+                    val image = RemoteImageCache.load(track.artworkUrl, maxDim = 900) ?: return@launch
+                    if (_state.value.currentTrack?.id == track.id && _state.value.isActive)
+                        _state.value = _state.value.copy(artwork = image)
+                }
+            }
+            override fun onAudioSessionIdChanged(audioSessionId: Int) {
+                if (exoPlayer === player) _ownedSession.value = audioSessionId
+            }
+
             override fun onPlaybackStateChanged(playbackState: Int) {
+                if (exoPlayer !== player || !_state.value.isActive) return
                 Log.i(TAG, "ExoPlayer state=$playbackState isPlaying=${player.isPlaying} pos=${player.currentPosition} dur=${player.duration} suppress=${player.playbackSuppressionReason}")
                 when (playbackState) {
                     Player.STATE_READY -> {
@@ -242,6 +287,7 @@ class SpatialAudioEngine(
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (exoPlayer !== player || !_state.value.isActive) return
                 if (_state.value.isActive) {
                     _state.value = _state.value.copy(isPlaying = isPlaying)
                     if (!isPlaying) {
@@ -253,12 +299,13 @@ class SpatialAudioEngine(
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                Log.w(TAG, "ExoPlayer direct audio error: ${error.errorCodeName} fallback=$usingPreviewFallback", error)
+                if (exoPlayer !== player || !_state.value.isActive) return
+                Log.w(TAG, "ExoPlayer direct audio error: ${error.errorCodeName} fallback=$usingPreviewFallback")
                 val currentTrack = _state.value.currentTrack
                 // Fallback 1: If online stream failed and previewUrl exists, play preview seamlessly (never retry Bilibili for local tracks)
                 if (!usingPreviewFallback && currentTrack != null && currentTrack.localUri.isNullOrBlank() && !currentTrack.previewUrl.isNullOrBlank()) {
                     usingPreviewFallback = true
-                    Log.i(TAG, "Falling back to previewUrl for '${currentTrack.title}'")
+                    Log.i(TAG, "Falling back to previewUrl")
                     startStreamOnMain(
                         streamUrl = currentTrack.previewUrl,
                         headers = emptyMap(),
@@ -278,7 +325,7 @@ class SpatialAudioEngine(
                     )
                     scope.launch(Dispatchers.Main) {
                         delay(700L)
-                        if (_state.value.isActive && !_state.value.isPlaying && _state.value.currentTrack?.id == failedTrackId) {
+                        if (exoPlayer === player && _state.value.isActive && !_state.value.isPlaying && _state.value.currentTrack?.id == failedTrackId) {
                             skipNext()
                         }
                     }
@@ -307,6 +354,31 @@ class SpatialAudioEngine(
             runCatching {
                 onRequestPauseExternal()
                 val player = ensurePlayerOnMain()
+                val state = _state.value
+                val list = state.queue
+                // Keep the local album prepared across automatic transitions and
+                // manual skips. Never create a second player or restart the XR scene.
+                if (state.queueIndex in list.indices && list.all { it.source == "Bundled" && !it.localUri.isNullOrBlank() }) {
+                    if (preparedBundle == list && player.mediaItemCount == list.size && player.playerError == null) {
+                        player.seekTo(state.queueIndex, 0L)
+                    } else {
+                        val sources = list.map { song ->
+                            val item = MediaItem.Builder().setUri(requireNotNull(song.localUri)).setMediaId(song.id).build()
+                            ProgressiveMediaSource.Factory(DefaultDataSource.Factory(appContext)).createMediaSource(item)
+                        }
+                        preparedBundle = list
+                        player.setMediaSources(sources, state.queueIndex, 0L)
+                        player.repeatMode = Player.REPEAT_MODE_ALL
+                    }
+                    if (player.playbackState == Player.STATE_IDLE) player.prepare()
+                    player.playWhenReady = true
+                    _state.value = _state.value.copy(statusLabel = label, error = null,
+                        isPlaying = player.isPlaying, isLoading = player.playbackState != Player.STATE_READY)
+                    startTicker()
+                    return@runCatching
+                }
+                preparedBundle = emptyList()
+                player.repeatMode = Player.REPEAT_MODE_OFF
                 val httpFactory = DefaultHttpDataSource.Factory()
                     .setAllowCrossProtocolRedirects(true)
                     .setConnectTimeoutMs(12_000)
@@ -387,7 +459,7 @@ class SpatialAudioEngine(
 
             if (!track.localUri.isNullOrBlank()) {
                 streamUrl = track.localUri
-                label = if (track.source == "Bundled") "Aura 精选" else "本地曲库"
+                label = if (track.source == "Bundled") "星弦精选" else "本地曲库"
                 usingPreviewFallback = false
             } else {
                 val resolved = if (SourcePolicy.experimentalEnabled) {
@@ -408,15 +480,20 @@ class SpatialAudioEngine(
             }
 
             if (streamUrl.isNullOrBlank()) {
+                // Do not let an older, prepared media item play under the new title on retry.
+                if (!isActive || _state.value.currentTrack?.id != track.id) return@launch
+                releasePlayer()
+                SpatialPlaybackStateBus.publishAudioEnergy(AudioEnergySnapshot())
                 consecutiveErrorCount++
                 _state.value = _state.value.copy(
                     isLoading = false,
+                    isPlaying = false,
                     error = "该曲目暂无可用音源，可使用本地曲库或连接 Spotify"
                 )
                 return@launch
             }
 
-            Log.i(TAG, "Starting ExoPlayer SpatialAudio for '${track.title}': $label (mode=$currentMode)")
+            Log.i(TAG, "Starting ExoPlayer SpatialAudio (mode=$currentMode)")
             startStreamOnMain(streamUrl = streamUrl, headers = headers, label = label)
         }
     }
@@ -438,10 +515,13 @@ class SpatialAudioEngine(
     }
 
     private fun releasePlayer() {
-        exoPlayer?.let { old ->
+        preparedBundle = emptyList()
+        val released = exoPlayer
+        exoPlayer = null
+        released?.let { old ->
             runCatching { old.stop() }
             runCatching { old.release() }
         }
-        exoPlayer = null
+        _ownedSession.value = 0
     }
 }

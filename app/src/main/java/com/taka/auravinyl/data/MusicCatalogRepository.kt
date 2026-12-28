@@ -94,7 +94,6 @@ object MusicCatalogRepository {
     private val playlistCache = ConcurrentHashMap<String, SpotifyPlaylistDetail>()
     private val audioStreamCache = ConcurrentHashMap<String, ResolvedVideoStream>()
     private val translationCache = ConcurrentHashMap<String, List<String>>()
-    private val canvasStreamCache = ConcurrentHashMap<String, ResolvedVideoStream>()
     private val channelCache = ConcurrentHashMap<Int, List<CatalogTrack>>()
 
     @Volatile
@@ -344,7 +343,13 @@ object MusicCatalogRepository {
                     else if (diff < 8) score += 20
                     else if (diff > 25) score -= 35
                 }
-                if (o.optString("trackName").equals(cleanTitle, ignoreCase = true)) score += 30
+                // Search may strip "Live" or "Acoustic". Prefer the actual
+                // recording within the same results, retaining a plain fallback.
+                val recordedTitle = o.optString("trackName").trim()
+                if (recordedTitle.equals(title.trim(), ignoreCase = true)) score += 35
+                else if (recordedTitle.equals(cleanTitle, ignoreCase = true)) score += 20
+                if (album.isNotBlank() && o.optString("albumName").trim().equals(album.trim(), ignoreCase = true))
+                    score += 20
                 if (cleanArtist.isNotBlank() &&
                     o.optString("artistName").contains(cleanArtist, ignoreCase = true)
                 ) score += 25
@@ -506,7 +511,7 @@ object MusicCatalogRepository {
         }
     }
 
-    // --- Motion Canvas Stream (Strict Apple Official MV -> Hard-Gated Bilibili Official MV; ZERO unrelated videos!) ---
+    // Motion covers. The picker and automatic selection share the same filter.
 
     private val canvasBlacklistKeywords = listOf(
         "新闻联播", "央视", "cctv", "新闻频道", "新华社", "人民日报", "新闻", "时政", "快讯",
@@ -514,11 +519,6 @@ object MusicCatalogRepository {
         "弹唱", "钢琴版", "吉他版", "伴奏", "ktv", "消音", "鬼畜", "混剪", "合集", "歌单",
         "循环", "电台", "直播", "切片", "开箱", "测评", "vlog", "剧评", "影评", "攻略", "实况",
         "预告片", "花絮", "采访", "专访", "相声", "小品", "脱口秀", "纪录片"
-    )
-
-    private val stopWords = setOf(
-        "the", "and", "for", "with", "from", "that", "this", "your", "you", "are", "was",
-        "feat", "ft", "official", "video", "music", "audio", "remaster", "version", "live", "edit"
     )
 
     private fun normalizeForMatch(raw: String): String {
@@ -530,17 +530,27 @@ object MusicCatalogRepository {
 
     private fun hasCjk(text: String): Boolean = text.any { it.code in 0x4E00..0x9FFF || it.code in 0x3040..0x30FF }
 
-    private fun titleMatchesTrack(candidateTitle: String, cleanTrackTitle: String): Boolean {
-        val candNorm = normalizeForMatch(candidateTitle)
-        val trackNorm = normalizeForMatch(cleanTrackTitle)
-        if (candNorm.isBlank() || trackNorm.isBlank()) return false
-        if (candNorm.contains(trackNorm)) return true
-        // For CJK titles, require exact contiguous match (no partial single-character accidents)
-        if (hasCjk(trackNorm)) return false
-        val tokens = trackNorm.split(" ").filter { it.length >= 3 && it !in stopWords }
-        if (tokens.isEmpty()) return false
-        val hits = tokens.count { tok -> Regex("\\b${Regex.escape(tok)}\\b").containsMatchIn(candNorm) }
-        return if (tokens.size == 1) hits == 1 else hits.toFloat() / tokens.size >= 0.75f
+    // Match the whole recorded title, not a token from another song. Strip
+    // presentation labels, never recording/version qualifiers or locations.
+    private val featureLabel = Regex("""(?i)[(（]\s*(?:feat|ft)\.?\s+[^)）]+[)）]""")
+    private val endLabel = Regex("""(?i)(?:^|\s+)(?:official (?:music video|video|mv)|music video|官方\s*mv|官方音樂錄影帶|mv|4k|1080p|高清|hd)$""")
+    private val startLabel = Regex("""(?i)^(?:official (?:music video|video|mv)|music video|官方\s*mv|官方音樂錄影帶|mv|4k|1080p|高清|hd)\s+""")
+    private fun titleMatchesTrack(candidateTitle:String,trackTitle:String,primary:String=""):Boolean{
+        fun recorded(name:String)=normalizeForMatch(name.replace(featureLabel," "))
+        val wanted=recorded(trackTitle)
+        if(wanted.isBlank())return false
+        val cand=recorded(candidateTitle)
+        if(cand==wanted)return true
+        val who=normalizeForMatch(primary)
+        var stripped=cand
+        repeat(5){
+            if(stripped==wanted || (who.isNotBlank() &&
+                (stripped=="$who $wanted" || stripped=="$wanted $who")))return true
+            val next=stripped.replace(startLabel,"").replace(endLabel,"").trim()
+            if(next==stripped)return false
+            stripped=next
+        }
+        return false
     }
 
     private fun artistMatchesTrack(candidateText: String, rawArtist: String): Boolean {
@@ -564,53 +574,41 @@ object MusicCatalogRepository {
         }
     }
 
-    suspend fun resolveCanvasVideoStream(title: String, artist: String): ResolvedVideoStream? {
-        if (title.isBlank() || title == "等待播放曲目") return null
-        val key = "${title.trim()}|${artist.trim()}"
-        canvasStreamCache[key]?.takeIf { !it.isExpired() }?.let { return it }
-
+    internal suspend fun canvasChoices(title:String,artist:String):List<MusicVideoItem> = coroutineScope {
         val cleanTitle = cleanTrackName(title)
-        val primaryArtist = artist.split(",", "、", "&", "feat.", "ft.").firstOrNull()?.trim().orEmpty()
-        if (cleanTitle.isBlank()) return null
+        val primaryArtist = artist.split(",", "、", "&", "feat.", "ft.", "/").firstOrNull()?.trim().orEmpty()
+        if (cleanTitle.isBlank() || title == "等待播放曲目" || primaryArtist.isBlank()) return@coroutineScope emptyList()
 
-        // 1. First Priority: Official Apple iTunes Music Video (100% authentic artist MV, zero random/news spam!)
-        val appleCandidates = withContext(Dispatchers.IO) {
+        val apple = async(Dispatchers.IO) {
             val query = "$cleanTitle $primaryArtist".trim()
             val primaryCountry = if (hasCjk(query)) "HK" else "US"
             val firstList = searchItunesMvs(query, country = primaryCountry)
             if (firstList.isNotEmpty() || primaryCountry == "US") firstList
             else searchItunesMvs(query, country = "US")
         }
-        val verifiedApple = appleCandidates.firstOrNull { mv ->
+        val bili = if (SourcePolicy.bilibiliCanvasEnabled) withContext(Dispatchers.IO) {
+            searchBilibiliMvs("$cleanTitle $primaryArtist MV", appendMv = false)
+        } else emptyList()
+        verifiedCovers(title, primaryArtist, bili, apple.await())
+    }
+
+    internal fun verifiedCovers(title:String, primaryArtist:String, bili:List<MusicVideoItem>,
+                                apple:List<MusicVideoItem>):List<MusicVideoItem>{
+        val verifiedApple = apple.filter { mv ->
             val rawMvTitle = mv.title.substringBefore(" · Official Preview")
-            titleMatchesTrack(rawMvTitle, cleanTitle) && artistMatchesTrack(mv.author, artist)
-        }
-        if (verifiedApple != null && !verifiedApple.directUrl.isNullOrBlank()) {
-            val stream = ResolvedVideoStream(
-                url = verifiedApple.directUrl,
-                headers = mapOf("User-Agent" to UA),
-                qualityLabel = "Apple MV 动态",
-                title = verifiedApple.title
-            )
-            canvasStreamCache[key] = stream
-            Log.i(TAG, "Canvas verified via Apple Official MV: '${verifiedApple.title}' by '${verifiedApple.author}'")
-            return stream
+            mv.provider=="itunes" && !mv.directUrl.isNullOrBlank() &&
+                titleMatchesTrack(rawMvTitle,title,primaryArtist) && artistMatchesTrack(mv.author,primaryArtist)
         }
 
-        // 2. Experimental fallback (compile-time disabled in release builds)
-        if (!SourcePolicy.experimentalEnabled) return null
-        val biliItems = withContext(Dispatchers.IO) {
-            searchBilibiliMvs("$cleanTitle $primaryArtist Official MV", appendMv = false)
-                .ifEmpty { searchBilibiliMvs("$cleanTitle $primaryArtist MV", appendMv = false) }
-        }
-        val verifiedBili = biliItems.filter { item ->
+        val verifiedBili = bili.filter { item ->
+            if (item.provider!="bilibili" || item.bvid.isNullOrBlank()) return@filter false
             val combinedLower = "${item.title} ${item.author}".lowercase()
             val blacklisted = canvasBlacklistKeywords.any { kw -> combinedLower.contains(kw) }
             if (blacklisted) return@filter false
             val durSec = parseDurationSeconds(item.durationText)
             if (durSec in 1..59 || durSec > 600) return@filter false
-            val hasTitle = titleMatchesTrack(item.title, cleanTitle)
-            val hasArtist = artistMatchesTrack("${item.title} ${item.author}", artist)
+            val hasTitle = titleMatchesTrack(item.title,title,primaryArtist)
+            val hasArtist = artistMatchesTrack("${item.title} ${item.author}", primaryArtist)
             val looksLikeMv = combinedLower.contains("mv") || combinedLower.contains("official") ||
                 combinedLower.contains("music video") || combinedLower.contains("官方")
             hasTitle && hasArtist && looksLikeMv
@@ -623,16 +621,13 @@ object MusicCatalogRepository {
             s
         }
 
-        for (cand in verifiedBili.take(2)) {
-            val stream = resolveVideoStream(cand, preferredQn = 80, preferSingleMp4 = true)
-            if (stream != null) {
-                canvasStreamCache[key] = stream
-                Log.i(TAG, "Canvas verified via Bilibili Official MV: '${cand.title}' (${cand.durationText})")
-                return stream
-            }
-        }
-        Log.i(TAG, "Canvas: no verified official MV for '$cleanTitle' - '$artist', falling back to 3D Spatial Living Art")
-        return null
+        return (verifiedBili.take(6) + verifiedApple.take(2)).distinctBy { it.id }
+    }
+
+    internal suspend fun resolveCanvasChoice(item: MusicVideoItem): ResolvedVideoStream? {
+        if (item.provider=="itunes") return resolveVideoStream(item)
+        if (item.provider!="bilibili" || item.directUrl!=null || !SourcePolicy.bilibiliCanvasEnabled) return null
+        return resolveTrack(item, preferredQn=64, preferSingleMp4=false, canvasOnly=true)
     }
 
     // --- 4 Curated Discovery Channels (replaces seasonal Christmas-only chart!) ---
@@ -680,7 +675,7 @@ object MusicCatalogRepository {
 
     suspend fun resolveFullAudioStream(title: String, artist: String): ResolvedVideoStream? {
         if (!SourcePolicy.experimentalEnabled) return null
-        Log.i(TAG, "resolveFullAudioStream invoked for '$title' - '$artist'")
+        Log.i(TAG, "resolveFullAudioStream invoked")
         val key = "${title.trim()}|${artist.trim()}"
         audioStreamCache[key]?.takeIf { !it.isExpired() }?.let { return it }
         val cleanTitle = cleanTrackName(title)
@@ -830,7 +825,7 @@ object MusicCatalogRepository {
         mvSearchCache[clean]?.let { return@coroutineScope it }
 
         val itunesDef = async(Dispatchers.IO) { searchItunesMvs(clean) }
-        val bili = if (SourcePolicy.experimentalEnabled) {
+        val bili = if (SourcePolicy.bilibiliMvEnabled) {
             async(Dispatchers.IO) { searchBilibiliMvs(clean, appendMv = true) }
                 .await()
                 .filterNot { item ->
@@ -841,8 +836,9 @@ object MusicCatalogRepository {
             emptyList()
         }
         val itunes = itunesDef.await()
-        val combined = (bili + itunes).take(16)
-        if (combined.isNotEmpty()) {
+        // Retain Apple previews for manual selection, even on a full page of duplicates.
+        val combined = (bili.distinctBy { it.id }.take(12) + itunes.distinctBy { it.id }).take(16)
+        if (combined.isNotEmpty() && (!SourcePolicy.bilibiliMvEnabled || bili.isNotEmpty())) {
             mvSearchCache[clean] = combined
         }
         combined
@@ -850,7 +846,6 @@ object MusicCatalogRepository {
 
     fun clearVideoStreamCache() {
         mvStreamCache.clear()
-        canvasStreamCache.clear()
         audioStreamCache.clear()
     }
 
@@ -904,7 +899,7 @@ object MusicCatalogRepository {
             for (i in 0 until arr.length()) {
                 val it = arr.getJSONObject(i)
                 val bvid = it.optString("bvid")
-                if (bvid.isBlank()) continue
+                if (!bvid.matches(Regex("BV[A-Za-z0-9]{10}"))) continue
                 val rawTitle = it.optString("title")
                     .replace(Regex("<[^>]+>"), "")
                     .replace("&amp;", "&")
@@ -991,9 +986,14 @@ object MusicCatalogRepository {
         item: MusicVideoItem,
         preferredQn: Int = 120,
         preferSingleMp4: Boolean = false,
-    ): ResolvedVideoStream? {
+    ): ResolvedVideoStream? = resolveTrack(item, preferredQn, preferSingleMp4, canvasOnly=false)
+
+    private suspend fun resolveTrack(item:MusicVideoItem, preferredQn:Int, preferSingleMp4:Boolean,
+                                     canvasOnly:Boolean):ResolvedVideoStream? {
+        val allowBili = if (canvasOnly) SourcePolicy.bilibiliCanvasEnabled else SourcePolicy.bilibiliMvEnabled
+        if (item.provider == "bilibili" && !allowBili) return null
         val authKey = if (BilibiliAuthManager.isLoggedIn()) "u" else "g"
-        val cacheKey = "${item.id}_${authKey}_${preferredQn}_${preferSingleMp4}"
+        val cacheKey = "${item.id}_${authKey}_${preferredQn}_${preferSingleMp4}_$canvasOnly"
         mvStreamCache[cacheKey]?.takeIf { !it.isExpired() }?.let { return it }
         if (!item.directUrl.isNullOrBlank()) {
             val res = ResolvedVideoStream(
@@ -1005,6 +1005,7 @@ object MusicCatalogRepository {
             mvStreamCache[cacheKey] = res
             return res
         }
+        if (!allowBili || item.provider != "bilibili") return null
         val bvid = item.bvid ?: return null
 
         return withContext(Dispatchers.IO) {
@@ -1021,6 +1022,14 @@ object MusicCatalogRepository {
             }.getOrDefault(0L)
             if (cid <= 0L) return@withContext null
 
+            // Ask for a single silent DASH representation, capped at 720p.
+            // No mixed MP4 fallback, no separate audio request or playback owner.
+            if (canvasOnly) {
+                val body = httpGet(
+                    "https://api.bilibili.com/x/player/playurl?bvid=$bvid&cid=$cid&qn=$preferredQn&fnval=16", hdrs
+                ) ?: return@withContext null
+                return@withContext parseBiliDashStream(body, item.title, preferredQn, videoOnly=true)
+            }
             // 1. Use Bilibili DASH when logged in (unlocks 1080P / 1080P+ / 1080P60 / 4K).
             // Guests get capped at 480P on DASH, whereas html5 durl gives crisp 720P!
             if (!preferSingleMp4 && BilibiliAuthManager.isLoggedIn()) {
@@ -1031,7 +1040,7 @@ object MusicCatalogRepository {
                 val dashResolved = dashBody?.let { parseBiliDashStream(it, item.title, preferredQn) }
                 if (dashResolved != null) {
                     mvStreamCache[cacheKey] = dashResolved
-                    Log.i(TAG, "Resolved Bilibili DASH $bvid -> ${dashResolved.qualityLabel} (qn=${dashResolved.qn}, avail=${dashResolved.availableQualities.map { it.first }})")
+                    Log.i(TAG, "Resolved Bilibili DASH -> ${dashResolved.qualityLabel} (qn=${dashResolved.qn}, avail=${dashResolved.availableQualities.map { it.first }})")
                     return@withContext dashResolved
                 }
             }
@@ -1068,9 +1077,9 @@ object MusicCatalogRepository {
 
             if (resolved != null) {
                 mvStreamCache[cacheKey] = resolved
-                Log.i(TAG, "Resolved Bilibili MP4 $bvid -> ${resolved.qualityLabel} (qn=${resolved.qn})")
+                Log.i(TAG, "Resolved Bilibili MP4 -> ${resolved.qualityLabel} (qn=${resolved.qn})")
             } else {
-                Log.w(TAG, "Failed to resolve Bilibili playurl for $bvid")
+                Log.w(TAG, "Failed to resolve Bilibili playurl")
             }
             resolved
         }
@@ -1093,15 +1102,14 @@ object MusicCatalogRepository {
             ?: candidates.firstOrNull().orEmpty()
     }
 
-    private fun parseBiliDashStream(body: String, title: String, preferredQn: Int): ResolvedVideoStream? {
+    private fun parseBiliDashStream(body: String, title: String, preferredQn: Int, videoOnly:Boolean=false): ResolvedVideoStream? {
         return runCatching {
             val root = JSONObject(body)
             if (root.optInt("code") != 0) return@runCatching null
             val data = root.optJSONObject("data") ?: return@runCatching null
             val dash = data.optJSONObject("dash") ?: return@runCatching null
             val videos = dash.optJSONArray("video") ?: return@runCatching null
-            val audios = dash.optJSONArray("audio") ?: return@runCatching null
-            if (videos.length() == 0 || audios.length() == 0) return@runCatching null
+            if (videos.length() == 0) return@runCatching null
 
             data class DashTrack(val id: Int, val codecId: Int, val bandwidth: Long, val url: String)
 
@@ -1126,13 +1134,15 @@ object MusicCatalogRepository {
             // Prefer AVC (7) & HEVC (12) for smooth Snapdragon XR hardware decode; avoid AV1 (13) unless only choice
             val hwVideos = allVideos.filter { it.codecId == 7 || it.codecId == 12 }.ifEmpty { allVideos }
             val availableQns = hwVideos.map { it.id }.distinct().sortedDescending()
-            val chosenQn = availableQns.firstOrNull { it <= preferredQn } ?: availableQns.first()
+            val chosenQn = availableQns.firstOrNull { it <= preferredQn }
+                ?: if (videoOnly) return@runCatching null else availableQns.first()
             val sameQn = hwVideos.filter { it.id == chosenQn }
             val bestVideo = sameQn.sortedWith(
                 compareByDescending<DashTrack> { if (chosenQn >= 120) it.codecId == 12 else it.codecId == 7 }
                     .thenByDescending { it.bandwidth }
             ).first()
 
+            val audios = if (videoOnly) JSONArray() else dash.optJSONArray("audio") ?: return@runCatching null
             var bestAudioUrl = ""
             var bestAudioBw = -1L
             for (i in 0 until audios.length()) {
@@ -1146,12 +1156,12 @@ object MusicCatalogRepository {
                     bestAudioUrl = url
                 }
             }
-            if (bestAudioUrl.isBlank()) return@runCatching null
+            if (!videoOnly && bestAudioUrl.isBlank()) return@runCatching null
 
             val availList = availableQns.map { it to biliQualityLabel(it) }
             ResolvedVideoStream(
                 url = bestVideo.url,
-                audioUrl = bestAudioUrl,
+                audioUrl = if (videoOnly) null else bestAudioUrl,
                 headers = mapOf(
                     "Referer" to "https://www.bilibili.com/",
                     "Origin" to "https://www.bilibili.com",

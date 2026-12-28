@@ -97,28 +97,12 @@ class SpatialAudioProcessor : BaseAudioProcessor() {
     private var limAtk = 0.022f
     private var limRel = 0.00018f
 
-    // Real-time 3-band analyzer filters (1-pole IIR crossovers at ~180Hz and ~2400Hz)
-    private var lpBass = 0f
-    private var lpMid = 0f
-    private var bassAlpha = 0.025f
-    private var midAlpha = 0.28f
-
-    // Cross-buffer energy accumulators so no transient/kick drum is ever skipped
-    private var accBassSq = 0.0
-    private var accMidSq = 0.0
-    private var accTrebleSq = 0.0
-    private var accFrames = 0
-
-    // Envelope followers & moving bass average for crisp beat accent detection
-    private var envBass = 0f
-    private var envMid = 0f
-    private var envTreble = 0f
-    private var avgBass = 0.08f
-    private var beatPulse = 0f
+    // Real-time 2048-pt Radix-2 FFT + 48-bar perceptual melody & spectral-flux onset analyzer
+    private val spectrumAnalyzer = PerceptualSpectrumAnalyzer(SPECTRUM_BAR_COUNT)
     private var lastPublishNs = 0L
 
-    // 7-slot (~224ms @ 32ms/slot) ring delay to align visual pulse with AudioSink output latency
-    private val delaySlots = 7
+    // Tight 2-slot (~32ms @ 60Hz) ring buffer matching low-latency AudioTrack output without lagging behind the beat
+    private val delaySlots = 2
     private val energyDelayRing = Array(delaySlots) { AudioEnergySnapshot() }
     private var delayWriteIdx = 0
 
@@ -144,10 +128,9 @@ class SpatialAudioProcessor : BaseAudioProcessor() {
         lenL2 = (fs * 0.041f).toInt().coerceIn(256, hallL2.size - 1)
         lenR2 = (fs * 0.053f).toInt().coerceIn(256, hallR2.size - 1)
 
-        // 1-pole filter coefficients
+        // 1-pole filter coefficients & FFT sample rate
         sideHpAlpha = (twoPi * 150f) / (twoPi * 150f + fs)
-        bassAlpha = (twoPi * 180f) / (twoPi * 180f + fs)
-        midAlpha = (twoPi * 2400f) / (twoPi * 2400f + fs)
+        spectrumAnalyzer.configureSampleRate(sampleRateHz)
 
         // Limiter (~1ms attack, ~120ms release) & Late-Night AGC (~450ms release)
         limAtk = (1f / (fs * 0.001f)).coerceIn(0.005f, 0.25f)
@@ -189,18 +172,9 @@ class SpatialAudioProcessor : BaseAudioProcessor() {
             val rawL = inputBuffer.short.toFloat() / 32768f
             val rawR = inputBuffer.short.toFloat() / 32768f
 
-            // --- 1. Cross-buffer 3-band energy measurement on dry stereo sum ---
+            // --- 1. Feed dry mono sum into 1024-pt real-time FFT ring buffer ---
             val mono = 0.5f * (rawL + rawR)
-            lpBass += bassAlpha * (mono - lpBass)
-            lpMid += midAlpha * (mono - lpMid)
-            val bassSample = lpBass
-            val midSample = lpMid - lpBass
-            val trebleSample = mono - lpMid
-
-            accBassSq += (bassSample * bassSample).toDouble()
-            accMidSq += (midSample * midSample).toDouble()
-            accTrebleSq += (trebleSample * trebleSample).toDouble()
-            accFrames++
+            spectrumAnalyzer.pushSample(mono)
 
             // --- 2. Stereo Soundstage DSP ---
             var procL = rawL
@@ -313,39 +287,12 @@ class SpatialAudioProcessor : BaseAudioProcessor() {
 
         out.flip()
 
-        // Publish cross-buffer smoothed telemetry at ~30 Hz with AudioSink latency ring alignment
+        // Publish 48-bar real-time perceptual FFT + onset beat telemetry at ~60 Hz (~16ms cadence, ~32ms speaker alignment)
         val nowNs = System.nanoTime()
-        if (accFrames > 0 && nowNs - lastPublishNs >= 32_000_000L) {
+        if (spectrumAnalyzer.readyForFrame(512) && nowNs - lastPublishNs >= 16_000_000L) {
             lastPublishNs = nowNs
-            val invN = 1.0 / accFrames.toDouble()
-            val rmsBass = (sqrt(accBassSq * invN).toFloat() * 3.6f).coerceIn(0f, 1f)
-            val rmsMid = (sqrt(accMidSq * invN).toFloat() * 4.4f).coerceIn(0f, 1f)
-            val rmsTreble = (sqrt(accTrebleSq * invN).toFloat() * 6.0f).coerceIn(0f, 1f)
-
-            accBassSq = 0.0
-            accMidSq = 0.0
-            accTrebleSq = 0.0
-            accFrames = 0
-
-            envBass = envBass * 0.56f + rmsBass * 0.44f
-            envMid = envMid * 0.60f + rmsMid * 0.40f
-            envTreble = envTreble * 0.62f + rmsTreble * 0.38f
-
-            avgBass = avgBass * 0.92f + envBass * 0.08f
-            val onset = ((envBass - avgBass * 1.12f) * 3.2f).coerceIn(0f, 1f)
-            beatPulse = max(beatPulse * 0.72f, onset)
-
-            val overall = (envBass * 0.48f + envMid * 0.36f + envTreble * 0.16f).coerceIn(0f, 1f)
-            val fresh = AudioEnergySnapshot(
-                bass = envBass,
-                mid = envMid,
-                treble = envTreble,
-                energy = overall,
-                beatPulse = beatPulse,
-                isLivePcm = true,
-                timestampMs = System.currentTimeMillis()
-            )
-            // Read delayed snapshot (~224ms ago) before overwriting slot so visual pulse matches speakers
+            val fresh = spectrumAnalyzer.analyzePcmSnapshot(sourceTag = "pcm")
+            // Read 2-slot (~32ms) delayed snapshot so beat hits align tightly with temple speakers with zero sluggish lag
             val aligned = energyDelayRing[delayWriteIdx]
             energyDelayRing[delayWriteIdx] = fresh
             delayWriteIdx = (delayWriteIdx + 1) % delaySlots
@@ -376,16 +323,7 @@ class SpatialAudioProcessor : BaseAudioProcessor() {
         clearHallState()
         limGain = 1f
         wetRamp = 1f
-        lpBass = 0f
-        lpMid = 0f
-        accBassSq = 0.0
-        accMidSq = 0.0
-        accTrebleSq = 0.0
-        accFrames = 0
-        envBass = 0f
-        envMid = 0f
-        envTreble = 0f
-        beatPulse = 0f
+        spectrumAnalyzer.reset()
         for (i in energyDelayRing.indices) energyDelayRing[i] = AudioEnergySnapshot()
         delayWriteIdx = 0
         SpatialPlaybackStateBus.publishAudioEnergy(AudioEnergySnapshot())

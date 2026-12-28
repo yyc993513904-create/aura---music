@@ -1,5 +1,7 @@
 package com.taka.auravinyl.media
 
+import com.taka.auravinyl.content.supportedPlayer
+
 import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
@@ -24,9 +26,13 @@ import android.provider.Settings
 import android.util.Log
 import android.view.KeyEvent
 import androidx.compose.ui.graphics.Color
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -110,6 +116,7 @@ data class NowPlayingState(
     val radioAction: CustomActionSlot? = null,
     val supportsPlayFromSearch: Boolean = false,
     val lastActionHint: String = "",
+    val recordingYear: Int? = null,
 ) {
     fun currentPositionMs(): Long {
         if (durationMs <= 0L) return max(0L, basePositionMs)
@@ -154,11 +161,15 @@ class MediaBridge(private val appContext: Context) {
     private var activeControllers: List<MediaController> = emptyList()
     private var currentController: MediaController? = null
     private var preferredPackage: String? = null
-    private var lastArtworkHash: Int = 0
+    private var spotifyDispatchJob: Job? = null
+    private data class SessionArtwork(val source:String, val id:String, val title:String,
+                                      val artist:String, val album:String, val generation:Int)
+    private var lastArtwork: SessionArtwork? = null
     private var cachedPalette: AmbientPalette = AmbientPalette()
     private var spotifyBrowser: MediaBrowser? = null
     private var subscribedBrowserId: String? = null
     private var systemReceiverRegistered = false
+    private var sessionsRegistered = false
 
     private val systemEventReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -193,7 +204,10 @@ class MediaBridge(private val appContext: Context) {
 
     private val sessionsListener =
         MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
-            updateControllers(controllers ?: emptyList())
+            if (sessionsRegistered) {
+                if (isNotificationListenerEnabled()) updateControllers(controllers ?: emptyList())
+                else clearMediaAccess()
+            }
         }
 
     fun start() {
@@ -210,66 +224,131 @@ class MediaBridge(private val appContext: Context) {
             }
         }
         _isInteractive.value = runCatching { powerManager.isInteractive }.getOrDefault(true)
-        val granted = isNotificationListenerEnabled()
-        if (!granted) {
-            _state.value = _state.value.copy(
-                hasListenerPermission = false,
-                volumeFraction = readVolumeFraction()
-            )
-            return
-        }
-        try {
-            sessionManager.addOnActiveSessionsChangedListener(sessionsListener, listenerComponent)
-            refreshSessions()
-        } catch (_: SecurityException) {
-            _state.value = _state.value.copy(hasListenerPermission = false)
-        }
-        connectSpotifyBrowser()
+        refreshSessions()
     }
 
     fun stop() {
+        cancelSpotifyDispatch()
         if (systemReceiverRegistered) {
             runCatching { appContext.unregisterReceiver(systemEventReceiver) }
             systemReceiverRegistered = false
         }
-        runCatching {
+        clearMediaAccess()
+    }
+
+    private fun clearMediaAccess() {
+        if (sessionsRegistered) runCatching {
             sessionManager.removeOnActiveSessionsChangedListener(sessionsListener)
         }
+        sessionsRegistered = false
+        activeControllers = emptyList()
         detachController()
         disconnectSpotifyBrowser()
+        publishNoAccess()
+    }
+
+    private fun publishNoAccess() {
+        _state.value = NowPlayingState(
+            packageName = preferredPackage.orEmpty(),
+            sourceName = preferredPackage?.let { friendlySourceName(it) } ?: "Spotify",
+            volumeFraction = readVolumeFraction()
+        )
     }
 
     fun refreshSessions() {
-        val granted = isNotificationListenerEnabled()
-        if (!granted) {
-            _state.value = _state.value.copy(
-                hasListenerPermission = false,
-                volumeFraction = readVolumeFraction()
-            )
+        if (!isNotificationListenerEnabled()) {
+            clearMediaAccess()
             return
         }
         runCatching {
+            if (!sessionsRegistered) {
+                sessionManager.addOnActiveSessionsChangedListener(sessionsListener, listenerComponent)
+                sessionsRegistered = true
+                connectSpotifyBrowser()
+            }
             val controllers = sessionManager.getActiveSessions(listenerComponent)
             updateControllers(controllers)
         }.onFailure {
-            _state.value = _state.value.copy(hasListenerPermission = false)
+            clearMediaAccess()
         }
     }
 
+    // All transports, including the remote journey controls, share this main-thread owner.
+    fun cancelSpotifyDispatch() {
+        spotifyDispatchJob?.cancel()
+        spotifyDispatchJob = null
+    }
+
+    fun launchSpotifyPlayback(scope: CoroutineScope, playback: suspend () -> Unit) {
+        selectSource("com.spotify.music")
+        spotifyDispatchJob = scope.launch { playback() }
+    }
+
     fun selectSource(packageName: String) {
+        cancelSpotifyDispatch()
         preferredPackage = packageName
-        updateControllers(activeControllers)
+        if(sessionsRegistered) updateControllers(activeControllers) else publishNoAccess()
+    }
+
+    // Only the chosen player's *local* controller may receive this request.
+    internal fun localSession(pkg: String): Boolean {
+        val c = currentController ?: return false
+        return sessionsRegistered && c.packageName == pkg && runCatching {
+            c.playbackInfo?.playbackType == MediaController.PlaybackInfo.PLAYBACK_TYPE_LOCAL
+        }.getOrDefault(false)
+    }
+
+    internal fun requestRecording(pkg: String, uri: String, mediaId: String, resume: Boolean): Boolean {
+        if (preferredPackage != pkg || !localSession(pkg)) return false
+        val controller = currentController ?: return false
+        return runCatching {
+            val actions = controller.playbackState?.actions ?: 0L
+            val control = controller.transportControls
+            when {
+                resume -> control.play()
+                actions and PlaybackState.ACTION_PLAY_FROM_URI != 0L ->
+                    control.playFromUri(Uri.parse(uri), null)
+                actions and PlaybackState.ACTION_PLAY_FROM_MEDIA_ID != 0L ->
+                    control.playFromMediaId(mediaId, null)
+                else -> return false
+            }
+            true
+        }.getOrDefault(false)
     }
 
     fun cycleSource() {
-        val list = _state.value.availableSources
+        val list = _state.value.availableSources.filter { supportedPlayer(it.packageName) }
         if (list.size <= 1) return
         val idx = list.indexOfFirst { it.packageName == _state.value.packageName }
         val next = list[(idx + 1) % list.size]
         selectSource(next.packageName)
     }
 
+    // Only an attached, matching session can receive commands from either room.
+    // A successful result means Android accepted the command, not that the track advanced.
+    fun dispatchImmersive(expected: String, command: Int): Boolean {
+        if (!supportedPlayer(expected) || !sessionsRegistered || command !in 1..3) return false
+        val session = currentController ?: return false
+        val state = _state.value
+        if (!state.hasListenerPermission || !state.hasActiveSession ||
+            state.packageName != expected || session.packageName != expected) return false
+        return try {
+            if (!isNotificationListenerEnabled()) return false
+            val playback = session.playbackState ?: return false
+            val controls = session.transportControls
+            cancelSpotifyDispatch()
+            when (command) {
+                1 -> controls.skipToPrevious()
+                2 -> if (playback.state == PlaybackState.STATE_PLAYING ||
+                    playback.state == PlaybackState.STATE_BUFFERING) controls.pause() else controls.play()
+                3 -> controls.skipToNext()
+            }
+            true
+        } catch (_: RuntimeException) { false }
+    }
+
     fun togglePlayPause() {
+        cancelSpotifyDispatch()
         val ctrl = currentController ?: return
         val pb = ctrl.playbackState
         if (pb?.state == PlaybackState.STATE_PLAYING) {
@@ -280,6 +359,7 @@ class MediaBridge(private val appContext: Context) {
     }
 
     fun pauseIfPlaying(): Boolean {
+        cancelSpotifyDispatch()
         val ctrl = currentController ?: return false
         return if (ctrl.playbackState?.state == PlaybackState.STATE_PLAYING) {
             ctrl.transportControls.pause()
@@ -290,18 +370,26 @@ class MediaBridge(private val appContext: Context) {
     }
 
     fun resumePlayback() {
+        cancelSpotifyDispatch()
         currentController?.transportControls?.play()
     }
 
+    fun resumeSpotifyPlayback() {
+        findSpotifyController()?.transportControls?.play()
+    }
+
     fun skipNext() {
+        cancelSpotifyDispatch()
         currentController?.transportControls?.skipToNext()
     }
 
     fun skipPrevious() {
+        cancelSpotifyDispatch()
         currentController?.transportControls?.skipToPrevious()
     }
 
     fun seekTo(positionMs: Long) {
+        cancelSpotifyDispatch()
         val ctrl = currentController ?: return
         val clamped = positionMs.coerceIn(0L, max(1L, _state.value.durationMs))
         ctrl.transportControls.seekTo(clamped)
@@ -312,6 +400,7 @@ class MediaBridge(private val appContext: Context) {
     }
 
     fun skipToQueueItem(queueId: Long) {
+        cancelSpotifyDispatch()
         val ctrl = currentController ?: return
         Log.i(TAG, "skipToQueueItem($queueId)")
         ctrl.transportControls.skipToQueueItem(queueId)
@@ -336,8 +425,13 @@ class MediaBridge(private val appContext: Context) {
      * Play a song directly on background Spotify WITHOUT leaving the spatial app!
      * Uses MediaController.TransportControls.playFromSearch which Spotify natively supports.
      */
-    fun playInSpotifyBackground(title: String, artist: String = "", album: String = ""): Boolean {
-        val ctrl = findSpotifyController() ?: currentController
+    fun playInSpotifyBackground(
+        title: String,
+        artist: String = "",
+        album: String = "",
+        allowActivityFallback: Boolean = false,
+    ): Boolean {
+        val ctrl = findSpotifyController()
         val query = buildString {
             append(title.trim())
             if (artist.isNotBlank() && !title.contains(artist, ignoreCase = true)) {
@@ -355,7 +449,7 @@ class MediaBridge(private val appContext: Context) {
                 if (album.isNotBlank()) putString(MediaStore.EXTRA_MEDIA_ALBUM, album)
                 putString("query", query)
             }
-            Log.i(TAG, "playFromSearch via ${ctrl.packageName}: '$query' (artist='$artist', title='$title')")
+            Log.i(TAG, "playFromSearch")
             runCatching {
                 ctrl.transportControls.playFromSearch(query, extras)
                 _state.value = _state.value.copy(lastActionHint = "正在切换：$title")
@@ -365,7 +459,9 @@ class MediaBridge(private val appContext: Context) {
             }
         }
 
-        // Fallback: if Spotify process isn't alive yet, send silent search intent
+        if (!allowActivityFallback) return false
+
+        // Fallback: if Spotify process isn't alive yet and caller allows one-time wakeup
         return runCatching {
             val intent = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
                 setPackage("com.spotify.music")
@@ -381,7 +477,7 @@ class MediaBridge(private val appContext: Context) {
     }
 
     fun playArtistOrPlaylistInSpotify(query: String, isArtist: Boolean = false): Boolean {
-        val ctrl = findSpotifyController() ?: currentController ?: return false
+        val ctrl = findSpotifyController() ?: return false
         val extras = Bundle().apply {
             if (isArtist) {
                 putString(MediaStore.EXTRA_MEDIA_FOCUS, MediaStore.Audio.Artists.ENTRY_CONTENT_TYPE)
@@ -391,7 +487,7 @@ class MediaBridge(private val appContext: Context) {
             }
             putString("query", query)
         }
-        Log.i(TAG, "playArtistOrPlaylist via ${ctrl.packageName}: '$query' isArtist=$isArtist")
+        Log.i(TAG, "playArtistOrPlaylist")
         return runCatching {
             ctrl.transportControls.playFromSearch(query, extras)
             _state.value = _state.value.copy(lastActionHint = "正在播放：$query")
@@ -434,16 +530,7 @@ class MediaBridge(private val appContext: Context) {
                 Log.w(TAG, "Failed to send MEDIA_BUTTON to ${comp.flattenToShortString()}", e)
             }
         }
-        // Dispatch privileged system media key ONLY when nothing else is playing, so Android's
-        // MediaSessionService grants FGS allowlist to Spotify's MediaButtonReceiver with ZERO 2D window!
-        if (!audioManager.isMusicActive) {
-            runCatching {
-                audioManager.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY, 0))
-                audioManager.dispatchMediaKeyEvent(KeyEvent(now, now + 20, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY, 0))
-                Log.i(TAG, "Dispatched AudioManager KEYCODE_MEDIA_PLAY for silent background wakeup")
-                sent = true
-            }
-        }
+        // A global media key can resume an unrelated paused app. Keep the wakeup targeted.
         // Also ping Spotify MediaBrowserService to spin up its background process without UI
         connectSpotifyBrowser()
         return sent
@@ -458,7 +545,7 @@ class MediaBridge(private val appContext: Context) {
         val actionsMask = ctrl.playbackState?.actions ?: 0L
         val canPlayUri = (actionsMask and PlaybackState.ACTION_PLAY_FROM_URI) != 0L
         val canPlaySearch = (actionsMask and PlaybackState.ACTION_PLAY_FROM_SEARCH) != 0L
-        Log.i(TAG, "playSpotifyUriSilently: uri=$uri canUri=$canPlayUri canSearch=$canPlaySearch fallback='$fallbackTitle - $fallbackArtist'")
+        Log.i(TAG, "Spotify transport: uri=$canPlayUri search=$canPlaySearch")
         if (canPlayUri) {
             val ok = runCatching {
                 ctrl.transportControls.playFromUri(Uri.parse(uri), null)
@@ -472,37 +559,37 @@ class MediaBridge(private val appContext: Context) {
         return false
     }
 
-    fun playSpotifyUriAndReturn(uri: String): Boolean {
-        Log.i(TAG, "playSpotifyUriAndReturn (last-resort wakeup): $uri")
-        return runCatching {
+    suspend fun playSpotifyUriAndReturn(uri: String): Boolean {
+        Log.i(TAG, "playSpotifyUriAndReturn (last-resort wakeup)")
+        val opened = runCatching {
             val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(uri)).apply {
                 setPackage("com.spotify.music")
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
             }
             appContext.startActivity(viewIntent)
-            // Bring Aura Music spatial window right back to front cleanly
-            listOf(550L, 1150L).forEach { delayMs ->
-                mainHandler.postDelayed({
-                    runCatching {
-                        val back = appContext.packageManager.getLaunchIntentForPackage(appContext.packageName)
-                        if (back != null) {
-                            back.addFlags(
-                                Intent.FLAG_ACTIVITY_NEW_TASK or
-                                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
-                                    Intent.FLAG_ACTIVITY_NO_ANIMATION
-                            )
-                            appContext.startActivity(back)
-                        }
-                    }
-                }, delayMs)
+        }.isSuccess
+        if (!opened) return false
+        // Keep both returns at 550/1150 ms, tied to this request and its window lifetime.
+        for (waitMs in listOf(550L, 600L)) {
+            delay(waitMs)
+            runCatching {
+                val back = appContext.packageManager.getLaunchIntentForPackage(appContext.packageName)
+                if (back != null) {
+                    back.addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                            Intent.FLAG_ACTIVITY_NO_ANIMATION
+                    )
+                    appContext.startActivity(back)
+                }
             }
-            true
-        }.getOrDefault(false)
+        }
+        return true
     }
 
     fun playSpotifyUri(uri: String): Boolean {
-        val ctrl = findSpotifyController() ?: currentController ?: return false
-        Log.i(TAG, "playFromUri: $uri")
+        val ctrl = findSpotifyController() ?: return false
+        Log.i(TAG, "playFromUri")
         return runCatching {
             ctrl.transportControls.playFromUri(Uri.parse(uri), null)
             true
@@ -510,18 +597,24 @@ class MediaBridge(private val appContext: Context) {
     }
 
     fun playBrowserMediaId(mediaId: String): Boolean {
-        val ctrl = findSpotifyController() ?: currentController ?: return false
-        Log.i(TAG, "playFromMediaId: $mediaId")
+        val ctrl = findSpotifyController() ?: return false
+        Log.i(TAG, "playFromMediaId")
         return runCatching {
             ctrl.transportControls.playFromMediaId(mediaId, null)
             true
         }.getOrDefault(false)
     }
 
-    fun updatePaletteFromBitmap(bitmap: Bitmap) {
-        val pal = extractAmbientPalette(bitmap)
-        cachedPalette = pal
-        _state.value = _state.value.copy(palette = pal)
+    internal fun paletteForDisplay(bitmap: Bitmap): AmbientPalette {
+        if (bitmap.isRecycled) return AmbientPalette()
+        val readable = if (bitmap.config == Bitmap.Config.HARDWARE) {
+            runCatching { bitmap.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull() ?: return AmbientPalette()
+        } else bitmap
+        return try {
+            runCatching { extractAmbientPalette(readable) }.getOrElse { AmbientPalette() }
+        } finally {
+            if (readable !== bitmap) readable.recycle()
+        }
     }
 
     fun setVolumeFraction(fraction: Float) {
@@ -558,13 +651,9 @@ class MediaBridge(private val appContext: Context) {
      * Returns true if an active session was attached right away.
      */
     fun openOrControl(packageName: String): Boolean {
+        selectSource(packageName)
         refreshSessions()
-        val hasSession = activeControllers.any { it.packageName == packageName }
-        preferredPackage = packageName
-        if (hasSession) {
-            selectSource(packageName)
-            return true
-        }
+        if (currentController?.packageName == packageName) return true
         openSourceApp(packageName)
         return false
     }
@@ -576,17 +665,19 @@ class MediaBridge(private val appContext: Context) {
         runCatching { appContext.startActivity(intent) }
     }
 
-    fun openNotificationListenerSettings() {
-        val intent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    fun openNotificationListenerSettings(): Boolean {
+        val detail = Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS)
+            .putExtra(Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME, listenerComponent.flattenToString())
+        return listOf(detail, Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)).any { intent ->
+            runCatching { appContext.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }.isSuccess
         }
-        appContext.startActivity(intent)
     }
 
     // --- Spotify MediaBrowser probe & library navigation ---
 
     fun connectSpotifyBrowser() {
         mainHandler.post {
+            if (!sessionsRegistered) return@post
             disconnectSpotifyBrowser()
             _browserState.value = _browserState.value.copy(status = "connecting")
             tryConnectBrowserService(
@@ -604,7 +695,7 @@ class MediaBridge(private val appContext: Context) {
             override fun onConnected() {
                 val browser = spotifyBrowser ?: return
                 val root = runCatching { browser.root }.getOrNull().orEmpty()
-                Log.i(TAG, "SpotifyBrowser CONNECTED (${component.shortClassName}) root='$root'")
+                Log.i(TAG, "SpotifyBrowser CONNECTED (${component.shortClassName})")
                 if (root.isBlank()) {
                     _browserState.value = SpotifyBrowserState(status = "rejected")
                     return
@@ -677,7 +768,7 @@ class MediaBridge(private val appContext: Context) {
                     parentId: String,
                     children: MutableList<MediaBrowser.MediaItem>
                 ) {
-                    Log.i(TAG, "SpotifyBrowser children($parentId) = ${children.size}")
+                    Log.i(TAG, "SpotifyBrowser children = ${children.size}")
                     val mapped = children.map { item ->
                         val desc = item.description
                         BrowserMediaItem(
@@ -694,7 +785,7 @@ class MediaBridge(private val appContext: Context) {
                 }
 
                 override fun onError(parentId: String) {
-                    Log.w(TAG, "SpotifyBrowser subscribe error($parentId)")
+                    Log.w(TAG, "SpotifyBrowser subscribe error")
                 }
             })
         }
@@ -723,15 +814,15 @@ class MediaBridge(private val appContext: Context) {
 
     private fun pickBestController(controllers: List<MediaController>): MediaController? {
         if (controllers.isEmpty()) return null
-        // Priority: 1. User-selected package -> 2. Currently playing session -> 3. Spotify -> 4. Any other
-        val preferred = preferredPackage?.let { pkg ->
-            controllers.firstOrNull { it.packageName == pkg }
+        // Explicit selection remains authoritative even during a session gap.
+        preferredPackage?.let { pkg ->
+            return controllers.firstOrNull { it.packageName==pkg && it.playbackState?.state==PlaybackState.STATE_PLAYING }
+                ?: controllers.firstOrNull { it.packageName==pkg }
         }
-        if (preferred != null) return preferred
-        val anyPlaying = controllers.firstOrNull {
-            it.playbackState?.state == PlaybackState.STATE_PLAYING
-        }
-        if (anyPlaying != null) return anyPlaying
+        controllers.firstOrNull {
+            supportedPlayer(it.packageName) && it.playbackState?.state==PlaybackState.STATE_PLAYING
+        }?.let { return it }
+        controllers.firstOrNull { it.playbackState?.state==PlaybackState.STATE_PLAYING }?.let { return it }
         return controllers.firstOrNull { it.packageName == "com.spotify.music" }
             ?: controllers.firstOrNull()
     }
@@ -742,6 +833,7 @@ class MediaBridge(private val appContext: Context) {
     }
 
     private fun publishCurrentController() {
+        if (!sessionsRegistered) return
         val sources = activeControllers
             .distinctBy { it.packageName }
             .map {
@@ -754,9 +846,11 @@ class MediaBridge(private val appContext: Context) {
 
         val ctrl = currentController
         if (ctrl == null) {
-            _state.value = _state.value.copy(
+            _state.value = NowPlayingState(
                 hasListenerPermission = true,
                 hasActiveSession = false,
+                packageName = preferredPackage.orEmpty(),
+                sourceName = preferredPackage?.let { friendlySourceName(it) } ?: "Spotify",
                 availableSources = sources,
                 volumeFraction = readVolumeFraction()
             )
@@ -776,19 +870,27 @@ class MediaBridge(private val appContext: Context) {
             ?: ""
         val album = meta?.getString(MediaMetadata.METADATA_KEY_ALBUM) ?: ""
         val duration = meta?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L
-        val art = meta?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+        val metadataArt = meta?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
             ?: meta?.getBitmap(MediaMetadata.METADATA_KEY_ART)
             ?: meta?.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
+        // Hardware bitmaps cannot be sampled by the palette extractor.
+        val art = metadataArt?.takeUnless { it.isRecycled }?.let { image ->
+            if (image.config == Bitmap.Config.HARDWARE)
+                runCatching { image.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
+            else image
+        }
         val artUri = normalizeMediaArtUrl(
             meta?.getString(MediaMetadata.METADATA_KEY_ALBUM_ART_URI)
                 ?: meta?.getString(MediaMetadata.METADATA_KEY_ART_URI)
+                ?: meta?.getString(MediaMetadata.METADATA_KEY_DISPLAY_ICON_URI)
         )
 
         val palette = if (art != null) {
-            val artHash = computeArtworkFingerprint(art, title, artist)
-            if (artHash != lastArtworkHash) {
-                lastArtworkHash = artHash
-                cachedPalette = extractAmbientPalette(art)
+            val key = SessionArtwork(ctrl.packageName, mediaId, title, artist, album,
+                metadataArt?.generationId ?: art.generationId)
+            if (key != lastArtwork) {
+                cachedPalette = paletteForDisplay(art)
+                lastArtwork = key
             }
             cachedPalette
         } else {
@@ -865,7 +967,8 @@ class MediaBridge(private val appContext: Context) {
         val speed = pb?.playbackSpeed?.takeIf { it > 0f } ?: 1f
 
         val prev = _state.value
-        val sameTrack = prev.title == title && prev.artist == artist
+        val sameTrack = prev.packageName == ctrl.packageName && prev.mediaId == mediaId &&
+            prev.album == album && prev.title == title && prev.artist == artist
 
         _state.value = NowPlayingState(
             hasListenerPermission = true,
@@ -877,10 +980,12 @@ class MediaBridge(private val appContext: Context) {
             artist = artist.ifBlank { friendlySourceName(ctrl.packageName) },
             album = album,
             artwork = art,
-            highResArtworkUrl = if (sameTrack) prev.highResArtworkUrl ?: artUri else artUri,
+            highResArtworkUrl = artUri,
             palette = palette,
             isPlaying = isPlaying,
             durationMs = max(0L, duration),
+            recordingYear = meta?.getLong(MediaMetadata.METADATA_KEY_YEAR)?.takeIf { it in 1000L..9999L }?.toInt()
+                ?: meta?.getString(MediaMetadata.METADATA_KEY_DATE)?.trim()?.take(4)?.toIntOrNull()?.takeIf { it in 1000..9999 },
             basePositionMs = max(0L, basePos),
             lastPositionUpdateElapsedMs = lastUpd,
             playbackSpeed = speed,
@@ -931,11 +1036,10 @@ class MediaBridge(private val appContext: Context) {
     }
 
     private fun isNotificationListenerEnabled(): Boolean {
-        val flat = Settings.Secure.getString(
-            appContext.contentResolver,
-            "enabled_notification_listeners"
-        ).orEmpty()
-        return flat.contains(appContext.packageName)
+        return runCatching {
+            appContext.getSystemService(android.app.NotificationManager::class.java)
+                ?.isNotificationListenerAccessGranted(listenerComponent) == true
+        }.getOrDefault(false)
     }
 
     private fun friendlySourceName(pkg: String): String = when {
@@ -973,14 +1077,6 @@ class MediaBridge(private val appContext: Context) {
                 accent = Color(0xFFC4B5FD),
                 deepBase = Color(0xFF0B1022)
             )
-    }
-
-    private fun computeArtworkFingerprint(bmp: Bitmap, title: String, artist: String): Int {
-        val cx = bmp.width / 2
-        val cy = bmp.height / 2
-        val p1 = runCatching { bmp.getPixel(cx, cy) }.getOrDefault(0)
-        val p2 = runCatching { bmp.getPixel(bmp.width / 4, bmp.height / 4) }.getOrDefault(0)
-        return (title.hashCode() * 31 + artist.hashCode()) * 31 + p1 + p2
     }
 
     /**

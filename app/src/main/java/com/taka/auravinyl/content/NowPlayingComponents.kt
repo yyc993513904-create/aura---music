@@ -171,6 +171,7 @@ internal fun AuraIconCircleButton(
 
 @Composable
 internal fun NowPlayingLeftHeader(
+    skyAction: @Composable () -> Unit,
     isDirect: Boolean,
     isDirectLoading: Boolean,
     directStatusLabel: String,
@@ -184,18 +185,18 @@ internal fun NowPlayingLeftHeader(
     isLoadingCanvas: Boolean,
     hasCanvasStream: Boolean,
     accentColor: Color,
-    onSwitchBackToSpotify: () -> Unit,
-    onCycleSource: () -> Unit,
+    isRoomLightfieldOn: Boolean = false,
+    onChooseSource: () -> Unit,
     onToggleMotionCover: () -> Unit,
+    onToggleRoomLightfield: () -> Unit = {},
     onEnterCompanionMode: () -> Unit,
 ) {
-    val statusClickable = (isDirect && hasActiveSession) || (hasListenerPermission && hasActiveSession && !isDirect)
     val sourceText = when {
         isDirect && isDirectLoading -> "加载中"
-        isDirect -> directStatusLabel.ifBlank { "Aura 精选" }
-        hasActiveSession && !isIdleNowPlaying -> sourceName
+        isDirect -> directStatusLabel.ifBlank { "星弦精选" }
+        sourceName=="网易云音乐" || sourceName=="汽水音乐" || (hasActiveSession && !isIdleNowPlaying) -> sourceName
         !spotifyDisplayName.isNullOrBlank() -> spotifyDisplayName
-        else -> "Aura 精选"
+        else -> "星弦精选"
     }
 
     Row(
@@ -211,19 +212,10 @@ internal fun NowPlayingLeftHeader(
                 .weight(1f, fill = false)
                 .padding(end = 8.dp)
                 .clip(RoundedCornerShape(100.dp))
-                .then(
-                    if (statusClickable) {
-                        Modifier
-                            .auraHover()
-                            .background(Color.White.copy(alpha = 0.08f))
-                            .clickable {
-                                if (isDirect) onSwitchBackToSpotify() else onCycleSource()
-                            }
-                            .padding(horizontal = 12.dp, vertical = 8.dp)
-                    } else {
-                        Modifier.padding(horizontal = 4.dp, vertical = 8.dp)
-                    }
-                ),
+                .auraHover()
+                .background(Color.White.copy(alpha = 0.08f))
+                .clickable(onClickLabel = "音乐来源和星云设置", onClick = onChooseSource)
+                .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -241,29 +233,36 @@ internal fun NowPlayingLeftHeader(
             )
             Text(
                 text = sourceText,
-                color = Color.White.copy(alpha = 0.68f),
-                fontSize = 13.sp,
+                color = Color.White.copy(alpha = 0.82f),
+                fontSize = 15.sp,
                 fontWeight = FontWeight.Normal,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
         }
 
-        // visionOS 44dp borderless pure-icon circle buttons
+        // Preserve all three original shortcuts.
         Row(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            skyAction()
             AuraIconCircleButton(
                 tooltip = when {
-                    !motionCoverEnabled -> "动态封面"
+                    !motionCoverEnabled -> "开启动态封面 · 哔哩哔哩 / Apple"
                     isLoadingCanvas -> "正在匹配动态封面"
-                    hasCanvasStream -> "动态封面 · 已开启"
-                    else -> "动态封面 · 已开启"
+                    hasCanvasStream -> "换封面 · 动态封面设置"
+                    else -> "动态封面 · 匹配与设置"
                 },
                 icon = AuraIconKind.Motion,
                 selected = motionCoverEnabled,
                 onClick = onToggleMotionCover
+            )
+            AuraIconCircleButton(
+                tooltip = if (isRoomLightfieldOn) "关闭全房光影" else "沉浸全房光影",
+                icon = AuraIconKind.MoonDim,
+                selected = isRoomLightfieldOn,
+                onClick = onToggleRoomLightfield
             )
             AuraIconCircleButton(
                 tooltip = "空间伴侣",
@@ -312,10 +311,11 @@ internal fun NowPlayingTrackMetaAndSeek(
                     text = when {
                         isIdleNowPlaying && !idleLeadTitle.isNullOrBlank() -> idleLeadTitle
                         isIdleNowPlaying && isLoadingQuickStart -> "正在准备曲库..."
-                        else -> activeTitle.ifBlank { "Aura Music" }
+                        activeTitle.isBlank() -> androidx.compose.ui.res.stringResource(com.taka.auravinyl.R.string.app_name)
+                        else -> activeTitle
                     },
                     color = Color.White,
-                    fontSize = 28.sp,
+                    fontSize = 30.sp,
                     fontWeight = FontWeight.Normal,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -342,7 +342,7 @@ internal fun NowPlayingTrackMetaAndSeek(
                 }
                 Text(
                     text = sub.ifBlank { "选择想听的歌曲" },
-                    color = if (isDirect && !directError.isNullOrBlank()) Color(0xFFFCA5A5) else Color.White.copy(alpha = 0.60f),
+                    color = if (isDirect && !directError.isNullOrBlank()) Color(0xFFFCA5A5) else Color.White.copy(alpha = 0.78f),
                     fontSize = 17.sp,
                     fontWeight = FontWeight.Normal,
                     maxLines = 1,
@@ -432,8 +432,8 @@ internal fun NowPlayingTrackMetaAndSeek(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Text(text = formatDurationMs(displayMs), color = Color.White.copy(alpha = 0.58f), fontSize = 13.sp)
-            Text(text = formatDurationMs(activeDurationMs), color = Color.White.copy(alpha = 0.58f), fontSize = 13.sp)
+            Text(text = formatDurationMs(displayMs), color = Color.White.copy(alpha = 0.74f), fontSize = 14.sp)
+            Text(text = formatDurationMs(activeDurationMs), color = Color.White.copy(alpha = 0.74f), fontSize = 14.sp)
         }
     }
 }

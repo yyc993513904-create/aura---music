@@ -1,115 +1,113 @@
-# Aura Music — PICO Spatial Music, Soundstage & Focus Companion
+![星弦图标](docs/icon.png)
 
-> **【PICO Space Program 参赛作品】**  
-> Built natively with **Kotlin + Jetpack Compose + PICO Spatial SDK 6.3.4 + Media3 ExoPlayer** for PICO OS 6 Spatial Computing.  
-> Licensed under the [MIT License](LICENSE).
+# 星弦 · Aura
 
-Aura Music reimagines listening and focusing in **Shared Space** as a calm, tactile stereoscopic companion — combining dynamic full-bleed album cover art, real Z-axis depth, a detachable floating spatial lyrics window with live PCM audio filament, real-time stereo soundstage DSP, an offline procedural ambient focus synthesizer with music sidechain ducking, and one-tap Shared-Space Companion Mode.
+**PICO 空间音乐播放器 · 2.0.13**　[下载与更新说明](https://github.com/yyc993513904-create/aura---music/releases/tag/v2.0.13)
 
----
+[前言](#前言) · [关于星弦](#关于星弦) · [听第一首歌](#听第一首歌) · [音乐从哪里来](#音乐从哪里来) · [安装与版本](#安装与版本) · [从源码构建](#从源码构建) · [许可](#许可)
 
-## What's New in V1.2.1
+## 前言
 
-1. **Native PICO Spatial Glass & Apple Music–Inspired Stereoscopic Overhaul (`AuraMotionArt.kt`, `NowPlayingComponents.kt`, `HomePage.kt`)**
-   - Lowered backdrop tint to `0.36` on PICO OS 6's native frosted-glass window container (`materialbackground=1`), letting real room passthrough breathe behind the cover art while eliminating distracting background motion.
-   - Single-focal-motion album stage (`+36dp` Z-depth) with live PCM beat-scale & ambient halo, 44dp borderless pure-icon circle controls with delayed spatial hover tooltips, and strict 4-radius / 6-type-scale concentric design tokens.
-   - Optical depth-of-field spatial lyrics (`28sp` uniform size to eliminate relayout jumps, `1–3dp` progressive blur + opacity falloff + `+24dp` Z-protrusion on the active line) and proper `+60dp` Z-layering on all modals to prevent stereoscopic Z-fighting.
+我特别羡慕我的发小。
 
-2. **Real-Time Stereo Soundstage DSP (`SpatialAudioProcessor.kt`, `SpatialAudioEngine.kt`)**
-   - Custom zero-allocation `Media3` `BaseAudioProcessor` (zero extra Android permissions) tuned specifically for PICO open-ear spatial temple speakers:
-     - **原声直出 (`ORIGINAL`)**: bit-transparent pass-through.
-     - **空间宽声场 (`SPATIAL_WIDE`)**: 150Hz Side high-pass (keeps low bass mono-tight to prevent open-ear acoustic cancellation), clean >150Hz Mid-Side widening with `-2dB` headroom, and true attack/release envelope limiting.
-     - **温暖音乐厅 (`CONCERT_HALL`)**: 2-stage Schroeder allpass diffuser feeding 4 decorrelated damped early-reflection lines.
-     - **深夜人声 (`LATE_NIGHT`)**: warm mid presence + slow ~450ms dynamic leveling targeting `-3dBFS`.
-   - Click-free 40ms wet crossfade on mode switching.
-   - Cross-buffer 3-band + beat-pulse PCM telemetry delayed via a 7-slot (~224ms) ring buffer to align visual halo & waveform with actual `AudioSink` speaker output.
+他学过画画，油画、水墨画、铅笔画他都会。他可以凭着记忆，把原来看过的东西画下来。
 
-3. **Offline Procedural Ambient Focus Synthesizer (`AmbientSoundscapeEngine.kt`)**
-   - Pure-DSP stereo `AudioTrack` synthesizer (48kHz native output, `THREAD_PRIORITY_AUDIO`, zero copyright, zero network, zero APK asset bloat): **窗外细雨 (Rain)**, **深夜壁炉 (Fireplace)**, **黑胶暖噪 (Vinyl)**, and **山谷夜风 (Night Wind)**.
-   - Built with Paul Kellet 3-pole pink noise, smooth random-walk organic modulation, and **automatic music sidechain ducking** (`1 - 0.35 * energy`) so ambient soundscapes gently breathe around active music.
+我也很想。
 
-4. **True Shared-Space Companion Mode (`HomePage.kt`, `FloatingLyricsWindow.kt`)**
-   - One tap on **伴侣** (or **雨夜专注伴侣** inside 声场与氛围) shrinks Aura Music into a `340×340dp` silent floating album cover and detaches the `760×186dp` floating spatial lyrics window **without entering Full Space**, so your Mac PICO Connect screen, browser, or reading windows remain right beside Aura Music.
-   - Optional Full-Space **沉浸暗场** (`Stage(Brightness.Dim)`) is available inside the Sound & Ambience panel with clear visibility of its Full-Space behavior.
+2020 年有一次，我想把自己做的一个梦画下来，手边就一张草稿纸和一支圆珠笔。我画得非常丑，丑到现在再看，我根本不知道自己当时画了个什么东西。
 
-5. **Pluggable, Legally Clear Audio Source Layer (`SourcePolicy.kt`, `LocalMusicRepository.kt`, `MediaBridge.kt`)**
-   - **Full-Path Spotify Spatial Companion**: connects via Spotify PKCE BYOK (`auramusic://callback`) and Android `MediaSession` (`playFromSearch` + silent background wake), routing personal playlists, search, and discovery tracks directly to Spotify without 2D window popups.
-   - **Local Music Folder (`本地曲库`)**: uses Android SAF (`ACTION_OPEN_DOCUMENT_TREE`, zero storage permissions) to scan user-owned MP3/M4A/FLAC/WAV/OGG folders with embedded album art extraction and full real-time Spatial Soundstage DSP.
-   - **Bundled CC0 1.0 Lo-Fi Demo Tracks (`assets/demo_music/`)**: ships 3 full-length 48kHz stereo public-domain Lo-Fi tracks (*First Snow*, *Blue Skies* by HoliznaCC0; *Low Under the Stars* by pickentcode — all CC0 1.0, full attribution in `assets/demo_music/LICENSES.md`) with custom minimalist cover art, playable offline right out of the box through all 4 Spatial Soundstage DSP modes.
-   - **Universal External Player Control**: controls Spotify, Apple Music, 汽水音乐 (`com.luna.music`), and other Android music apps via standard `MediaSession` APIs.
-   - **Public Metadata & Previews**: track discovery, 30-second previews, and synced lyrics come from public catalog APIs (iTunes / Deezer / LRCLIB). Experimental third-party sources are strictly compiled out (`ENABLE_EXPERIMENTAL_SOURCES = false`) by default and in all Release builds.
+这件事在 2019 年也发生过。我记得我梦到一只蝴蝶，被铁链拴在了井底。至于画出来的东西，和 2020 年的那幅可谓是平分秋色。
 
----
+我发小现在不怎么画画了。我偶尔还是会跟他念叨几句，说你这个能力我真的非常羡慕。但是这件事终究没什么下文了。
 
-## Architecture Overview
+我有好多爱好，我喜欢听听音乐，也喜欢写点东西，尽管都不怎么样。对我来说，音乐是座桥，文字是扇门。
 
-```text
-Media3 ExoPlayer (SpatialAudioEngine)
-  └── SpatialAudioProcessor (PCM 16-bit Stereo DSP + 3-Band Beat Analyzer + 7-Slot Latency Ring)
-        └── SpatialPlaybackStateBus (StateFlow<AudioEnergySnapshot> + Shared-Space Snapshot)
-              ├── AuraMotionArt (Leaf Canvas Halo & GPU graphicsLayer Beat Scale)
-              ├── FloatingLyricsWindow (Leaf 28-Bar Luminous Audio Filament + Z-Protruding Lyrics)
-              ├── SpatialSoundSanctuaryOverlay (Leaf 6-Bar Live Meter + DSP/Ambient Controls)
-              └── AmbientSoundscapeEngine (Pure-DSP Stereo AudioTrack + Music Sidechain Ducking)
-```
+比较遗憾的是，桥我不会修，门我倒是敲了好多年，也没能敲开。
 
-### Key Source Files
+只不过这段时间，修路的工具在拼命地迭代。
 
-| File | Responsibility |
+感谢 6.3 Astra 大人，感谢 Neon 大人，感谢圣诞节连续三次的额度重置，给了我一辆可以挂档弹射的轮椅，让我可以全速前进，走过桥，撞开眼前的大门。
+
+## 关于星弦
+
+很多城市里不是有那种往天上照的探照灯吗？有时候晚上坐在车里听歌，听着听着，窗外那几束光恰好跟歌对上了。我不知道你们有没有过这种感觉，反正那一下，我会觉得自己掉进了音乐里。
+
+这种事很难再来一遍。歌倒是可以往回拖几秒，探照灯不归我管。
+
+很多年前，我在 PSVR 上体验过一个叫《Paris》的作品。听着 The Chainsmokers 的《Paris》，沿着公路往前开，两边的高楼大厦跟着音乐一起动。我特别喜欢那段体验，以至于后来做 Aura 的时候，还真做了好几版公路。
+
+后来公路没了，倒是多了一条可以用手拨的银河。
+
+![星云里，星尘聚成了「你听」两个字，手边的光带舒展开来。](docs/nebula.jpg)
+
+## 听第一首歌
+
+我把 Fishmans 的《LONG SEASON》放在了首页。
+
+本来想的是，第一次用星弦，先给大家推荐一首我很喜欢的歌。选来选去，选了首三十五分钟的。
+
+要是听着听着，突然想到「哎，我得拿那首歌试试」，那就换。我折腾星弦，很大一部分原因就是想干这件事。
+
+![星弦 2.0.13 首页，右侧音乐来源下方是 LONG SEASON 和「开始体验」。](docs/player.png)
+
+### 从《LONG SEASON》开始
+
+点首页右侧的 **「开始体验」**。星弦会在 Spotify 和网易云音乐之间，优先选择上次与星弦一起使用的那一个，点播 Fishmans 1996 年的录音室版。这首歌由对应的音乐应用播放，需要已安装的客户端和可播放该曲的账号。
+
+第一次请按提示允许「同步封面与播控」和音频分析。使用网易云音乐时，可能还需要确认播放共享。星弦确认这台 PICO 正在播放对应版本并收到音乐信号后，会自动进入星云。
+
+如果只打开了歌曲页面，点播放，再回到星弦。若提示版本不符，请选 1996 年约 35 分钟的完整版，并确认播放设备是这台 PICO。等待超时后，点「重试」即可。
+
+### 换成你自己的歌
+
+1. **选歌。** 可以连接头显上的音乐应用，也可以在「本地音乐」里选择文件夹。想离线试试，打开「体验曲目」就能直接播放三首内置纯音乐。想看星尘聚成字，请选一首有同步歌词的歌。
+2. **进入星云。** 播放后点播放器上方的「星云」，按提示允许音频分析。想伸手试试，先在「星云」面板打开「徒手互动」并允许手部追踪。进入后收起播控面板。
+3. **拉开银河。** 在舒服的高度合掌，慢慢把双手分开。先用一只手轻拨，再试试两只手一起拨，看看远处的光带。放下手，星云还会跟着歌继续动。
+4. **切歌。** 打开「播控」即可切歌。使用外部播放器时，记得先开启「同步封面与播控」。
+
+*首页截图来自 2.0.13 的 PICO 模拟器。星云画面来自 2.0.11 的模拟回放，两版使用同一套星云渲染库。*
+
+## 音乐从哪里来
+
+| 音乐来源 | 使用方式 |
 | --- | --- |
-| `data/SourcePolicy.kt` | Compile-time compliance gate (`ENABLE_EXPERIMENTAL_SOURCES = false` in Release) |
-| `data/LocalMusicRepository.kt` | Bundled licensed demo manifest loader (`assets/demo_music/`) + zero-permission SAF local folder audio scanner |
-| `media/MediaBridge.kt` | Universal Android `MediaSession` controller with priority Spotify background playback (`playFromSearch` + silent wake) and multi-player sync |
-| `media/SpatialAudioProcessor.kt` | Zero-allocation Media3 `BaseAudioProcessor`: M/S widening, Schroeder hall diffusion, envelope limiter, latency-aligned PCM energy telemetry |
-| `media/AmbientSoundscapeEngine.kt` | Procedural stereo ambient focus synthesizer (Rain / Fireplace / Vinyl / Night Wind) with sidechain ducking |
-| `media/SpatialAudioEngine.kt` | Media3 `ExoPlayer` playback engine with automatic preview fallback and PICO OS 6 audio-focus handling |
-| `data/SpatialPlaybackStateBus.kt` | Process-local state bus synchronizing Main Window, Detached Floating Lyrics Window, and live PCM energy |
-| `content/NowPlayingComponents.kt` | Modular Now Playing glass pills, track metadata/seek bar, transport, and right panel controls |
-| `content/SpatialSoundSanctuaryOverlay.kt` | Frosted glass modal for Soundstage DSP, Ambient Focus Mixer, Cinema Dimming, and Companion Preset |
-| `content/FloatingLyricsWindow.kt` | Independent `760×186dp` Shared Space floating spatial lyrics window (`WindowContainer`) |
-| `content/AuraMotionArt.kt` | Stereoscopic Z-depth album stage, liquid aurora backdrop, and PICO `spatialHoverEffect` modifiers |
+| 体验曲目 | 直接播放随应用附带的三首曲目，可离线使用。 |
+| 本地音乐 | 通过系统选择器授权星弦读取指定的音乐文件夹。 |
+| Spotify | 在头显上播放音乐，星弦使用本机播放会话提供的实时频谱。可用性取决于客户端和系统。 |
+| 网易云音乐、汽水音乐 | 在系统弹窗中允许共享播放音频。星弦只分析所选应用允许共享的声音，切换来源时需重新授权。 |
 
----
+### 歌词和动态封面
 
-## Extending Aura Music (For Developers)
+有同步歌词时，星尘会聚成字，唱过的那一句会慢慢散回去。有些歌匹配不到同步歌词。动态封面可以从哔哩哔哩等来源匹配静音画面，匹配不到就保留原封面。声音始终来自你选的音乐来源。
 
-### Add a Custom Soundstage DSP Mode
-1. Add a new enum entry to `SpatialSoundstageMode` in `media/SpatialAudioProcessor.kt`.
-2. Add a branch in `SpatialAudioProcessor.queueInput()` (`when (activeModeInternal)`). Keep per-sample processing allocation-free; output is automatically protected by the 40ms wet crossfade and envelope limiter.
-3. The new mode automatically appears in `SpatialSoundSanctuaryOverlay.kt`.
+### 权限和联网
 
-### Add a Custom Procedural Ambient Scene
-1. Add a new enum entry to `AmbientScene` in `media/AmbientSoundscapeEngine.kt`.
-2. Implement the per-sample stereo synthesis branch in `AmbientSoundscapeEngine.runSynthLoop()` using the pre-computed Paul Kellet pink noise (`pinkL`/`pinkR`), brown noise (`brownL`/`brownR`), and organic random-walk modulators (`walkL`/`walkR`).
-3. Sidechain ducking, click-free fade-out, scene crossfade, and UI selector pills work automatically.
+系统会把播放分析列为音频权限。上述播放分析方式不采集麦克风声音。手部追踪、通知访问和系统播放共享按需授权。在线检索可能向第三方服务发送曲名、歌手、搜索词等信息，当前版本未开启外部歌词翻译。
 
----
+本地文件或外部播放器切换曲目时，星弦可能自动向 LRCLIB 查询歌词，发送歌名、歌手，以及可用的专辑名和时长。**关闭歌词显示仍可能发起查询。** 内置体验曲目会跳过这项查询。没有明确选择来源时，系统当前活跃的媒体会话也可能被选中。
 
-## Build Environment (PICO Vibe Lab Compatible)
+## 安装与版本
 
-- **Gradle Wrapper**: `8.13`
-- **Android Gradle Plugin (AGP)**: `8.13.2`
-- **Kotlin**: `2.1.20`
-- **PICO Spatial SDK BOM**: `com.pico.spatial:bom:6.3.4`
-- **Media3 ExoPlayer**: `1.5.1`
-- **SDK**: `compileSdk = 35`, `targetSdk = 35`, `minSdk = 35`
-- **JVM**: `11` (JDK 17 compatible)
+星弦面向支持 PICO Spatial SDK 的 PICO OS 6 设备，需要 ARM64 和 Android API 35 或更高版本。请在 [Releases](https://github.com/yyc993513904-create/aura---music/releases) 核对版本和安装包。首页的《LONG SEASON》入口从 2.0.13 开始提供。自行构建时，请先确认所用源码的版本。
 
-### Build Locally
+- **从 Aura Drift 2.0.11 或星弦 2.0.12 升级**　星弦 2.0.13 沿用应用标识 `com.taka.aurora.drift`，签名一致时可覆盖更新。自行构建的签名通常不同，请保留旧版和数据。
+- **已安装 [Aura Music 1.2.1 参赛版](https://github.com/yyc993513904-create/aura---music/tree/v1.2.1)**　参赛版与星弦使用不同的应用标识，可同时安装，设置彼此独立。
 
-```bash
-./gradlew assembleRelease
+## 从源码构建
+
+准备 JDK 17、Android SDK 35、Build Tools 35.0.0、Android NDK r27c（27.2.12479018）和 Bun。将 `JAVA_HOME`、`ANDROID_HOME` 和 `ANDROID_NDK_HOME` 指向本机对应目录。首次构建需要下载 Gradle 和 PICO SDK 等依赖。
+
+在 macOS 上进入项目根目录，依次运行以下命令。
+
+```sh
+bun tools/build-native.ts
+./gradlew :app:assembleDebug
 ```
 
-> Release builds compile cleanly without any `keystore/` or `local.properties` secrets (designed for PICO Vibe Lab cloud build & signing).
+第一条命令从 `cpp` 生成 ARM64 渲染库。每次修改 C++ 源码后，请先重新生成渲染库。第二条命令生成 `app/build/outputs/apk/debug/app-debug.apk`，此构建已关闭可调试标记。
 
----
+公开分发前，请单独配置并妥善保管长期签名密钥。源码不包含签名密钥、个人账号或本机配置。
 
-## Data Sources & Compliance
+## 许可
 
-- **Pluggable Audio Architecture**:
-  - **Bundled Demo (`assets/demo_music/`)**: Plays explicitly licensed local demo tracks (`LICENSES.md`) through our custom Spatial Soundstage DSP.
-  - **Local Folder (`本地曲库`)**: Users can import their own local music folders via Android SAF (`ACTION_OPEN_DOCUMENT_TREE`, no `READ_MEDIA_AUDIO` permission required) and enjoy full Spatial DSP.
-  - **External App Control**: Acts as a native PICO OS 6 spatial companion front-end for **Spotify** (with PKCE BYOK Connect + background `MediaSession` routing), Apple Music, 汽水音乐, and other installed Android music players via standard `MediaSession` APIs (audio stays in the external app).
-- **Built-in Ambience**: 100% procedurally synthesized in real time via Kotlin DSP (`AmbientSoundscapeEngine.kt`); zero third-party audio samples are bundled.
-- **Metadata & Previews**: Track discovery metadata, 30-second audio/MV previews, and synced lyrics are fetched from public catalog endpoints (iTunes Search API / Deezer API / LRCLIB). Experimental third-party sources are compiled out (`ENABLE_EXPERIMENTAL_SOURCES = false`) in all Release builds. All media copyrights belong to their respective owners.
+代码采用 [MIT 许可](LICENSE)。[内置体验曲目及封面说明](app/src/main/assets/demo_music/LICENSES.md) 和 [霞鹜文楷字体许可](app/src/main/assets/type/OFL.txt) 随源码提供。除内置体验曲目外，项目不分发第三方音乐、视频或歌词。第三方 SDK、服务和媒体遵循各自的许可及使用条款。本项目与上述平台无官方隶属关系。

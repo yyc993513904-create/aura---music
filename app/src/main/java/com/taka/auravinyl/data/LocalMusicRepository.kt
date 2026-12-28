@@ -97,8 +97,8 @@ object LocalMusicRepository {
                     }
                     val id = obj.optString("id").ifBlank { "bundled_$i" }
                     val title = obj.optString("title").ifBlank { file.substringBeforeLast('.') }
-                    val artist = obj.optString("artist").ifBlank { "Aura 精选" }
-                    val album = obj.optString("album").ifBlank { "Aura 空间精选" }
+                    val artist = obj.optString("artist").ifBlank { "星弦精选" }
+                    val album = obj.optString("album").ifBlank { "星弦空间精选" }
                     val durationMs = obj.optLong("durationMs", 0L).coerceAtLeast(0L)
                     val cover = obj.optString("cover").trim()
                     val coverUrl = if (cover.isNotBlank() && cover in assetFiles) {
@@ -118,7 +118,7 @@ object LocalMusicRepository {
                     )
                 }
             }.onFailure { e ->
-                Log.w(TAG, "loadBundledDemoTracks skipped/failed: ${e.message}")
+                Log.w(TAG, "loadBundledDemoTracks skipped/failed")
             }
             bundledLoaded = true
             _state.value = _state.value.copy(bundledTracks = result)
@@ -134,7 +134,7 @@ object LocalMusicRepository {
                 Intent.FLAG_GRANT_READ_URI_PERMISSION
             )
         }.onFailure { e ->
-            Log.w(TAG, "takePersistableUriPermission failed: ${e.message}")
+            Log.w(TAG, "takePersistableUriPermission failed")
         }
         val uriStr = treeUri.toString()
         appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -246,7 +246,7 @@ object LocalMusicRepository {
                 ?.toLongOrNull()?.takeIf { it > 0L }?.let { durationMs = it }
             hasEmbeddedArt = mmr.embeddedPicture != null
         } catch (e: Throwable) {
-            Log.d(TAG, "Metadata fallback for '$displayName': ${e.message}")
+            Log.d(TAG, "Metadata fallback")
         } finally {
             runCatching { mmr.release() }
         }

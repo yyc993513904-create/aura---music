@@ -59,6 +59,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -75,14 +76,19 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.pico.spatial.ui.design.SearchField
@@ -93,6 +99,7 @@ import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.design.windows.TabBar
 import com.pico.spatial.ui.design.windows.Toolbar
 import com.pico.spatial.ui.foundation.layout.offset
+import com.pico.spatial.ui.foundation.hover.disableSpatialHoverEffect
 import com.pico.spatial.ui.platform.ability.UpperLimbRenderMode
 import com.pico.spatial.ui.platform.containers.LocalSpatialNavigator
 import com.pico.spatial.ui.platform.containers.OpenStageResult
@@ -121,6 +128,7 @@ import com.taka.auravinyl.data.SpotifyPlaylistDetail
 import com.taka.auravinyl.data.SpotifyUserPlaylist
 import com.taka.auravinyl.data.rememberRemoteBitmap
 import com.taka.auravinyl.data.rememberTrackArtworkBitmap
+import com.taka.auravinyl.media.AmbientPalette
 import com.taka.auravinyl.media.AmbientScene
 import com.taka.auravinyl.media.AmbientSoundscapeEngine
 import com.taka.auravinyl.media.AmbientSoundscapeState
@@ -130,8 +138,18 @@ import com.taka.auravinyl.media.NowPlayingState
 import com.taka.auravinyl.media.QueueTrack
 import com.taka.auravinyl.media.SpatialAudioEngine
 import com.taka.auravinyl.media.SpatialSoundstageMode
+import com.taka.auravinyl.media.SystemAudioVisualizerBridge
 import com.taka.auravinyl.platform.DebugBridge
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.distinctUntilChangedBy
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 private const val TAB_NOW_PLAYING = 0
@@ -147,9 +165,51 @@ private const val TAB_VIDEO = 3
 private object AuraWindowSessionState {
     val activeTabState = mutableIntStateOf(TAB_NOW_PLAYING)
     val isMiniModeState = mutableStateOf(false)
+    val enteredImmersiveFromMiniState = mutableStateOf(false)
     val restoringFullWindowState = mutableStateOf(false)
     val motionCoverEnabledState = mutableStateOf(false)
     val bilingualEnabledState = mutableStateOf(true)
+}
+
+private data class LyricTrack(
+    val title:String, val artist:String, val album:String, val durationMs:Long,
+    val source:String, val bundled:Boolean, val id:String
+) {
+    // A notification can fill in artist, album and duration after playback
+    // begins. Prefer its recording ID. Keep the title for players that reuse IDs.
+    val key = if (id.isNotBlank()) {
+        listOf(source, "id", id.trim(), title.trim())
+    } else {
+        val seconds = if (durationMs > 0L) (durationMs + 500L) / 1000L else 0L
+        listOf(source, "tags", title.trim(), artist.trim(), album.trim(), seconds.toString())
+    }.joinToString("\u0000")
+}
+
+private fun stageTrack(local:DirectPlayerState, media:NowPlayingState):LyricTrack?{
+    if(local.isActive){
+        val song=local.currentTrack ?: return null
+        return LyricTrack(song.title,song.artist,song.album,local.durationMs,"D:"+song.source,
+            song.source=="Bundled",song.id)
+    }
+    if(!media.hasListenerPermission || !media.hasActiveSession ||
+        media.title.isBlank() || media.title=="等待播放曲目") return null
+    return LyricTrack(media.title,media.artist,media.album,media.durationMs,media.packageName,false,media.mediaId)
+}
+
+// Read the current session again on entry/exit. A minimized player's
+// composition may still be displaying metadata from a previous track.
+private fun currentCover(local:DirectPlayerState, remote:NowPlayingState): TideSession.Cover? {
+    if (local.isActive) {
+        val t=local.currentTrack ?: return null
+        return TideSession.Cover(listOf("local",t.id,t.title,t.artist).joinToString("\u0000"),local.artwork)
+    }
+    if(!remote.hasActiveSession || !remote.hasListenerPermission || !supportedPlayer(remote.packageName) ||
+        (remote.mediaId.isBlank() && (remote.title.isBlank() || remote.title=="等待播放曲目")))return null
+    // Cover provenance is stricter than a new-song event. A second record
+    // with no media ID should not borrow the first jacket or reset the music.
+    val fields=if(remote.mediaId.isNotBlank())listOf(remote.packageName,remote.mediaId,remote.title)
+        else listOf(remote.packageName,"",remote.title,remote.artist,remote.album)
+    return TideSession.Cover(fields.joinToString("\u0000"),remote.artwork)
 }
 
 private sealed class OpenedCollection {
@@ -172,7 +232,7 @@ fun WindowContainerScope.HomePage() {
     val spotifyAccount by SpotifyApiClient.state.collectAsState()
     val biliAccount by BilibiliAuthManager.state.collectAsState()
     val localMusic by LocalMusicRepository.state.collectAsState()
-    val isQishuiInstalled = remember(context) { mediaBridge.isPackageInstalled("com.luna.music") }
+
     val previewNotifiedIds = remember { mutableSetOf<String>() }
 
     val directEngine = remember {
@@ -190,6 +250,7 @@ fun WindowContainerScope.HomePage() {
 
     // Apple Vision Pro style silent Mini Cover Window Mode (persists across PICO resize config changes!)
     var isMiniMode by AuraWindowSessionState.isMiniModeState
+    var enteredImmersiveFromMini by AuraWindowSessionState.enteredImmersiveFromMiniState
     var restoringFullWindow by AuraWindowSessionState.restoringFullWindowState
     var miniShowOverlay by remember { mutableStateOf(false) }
 
@@ -201,8 +262,22 @@ fun WindowContainerScope.HomePage() {
 
     // Shared Space multi-window & ambient focus state (30Hz audioEnergy is collected ONLY inside leaf visualizers!)
     val spatialNavigator = LocalSpatialNavigator.current
+    val tide = rememberTide(){ toastText=it }
+    val lockWindow = tide.target || tide.visible
+    val season = remember(tide) { SeasonLaunch(context.applicationContext, tide, mediaBridge, directEngine, scope) }
+    DisposableEffect(season) { onDispose { season.cancel() } }
+    LaunchedEffect(mediaState.packageName, mediaState.isPlaying, mediaState.hasActiveSession, directState.isActive) {
+        if (!directState.isActive && mediaState.isPlaying && mediaState.hasActiveSession &&
+            mediaBridge.localSession(mediaState.packageName)) season.played(mediaState.packageName)
+    }
+    LaunchedEffect(activeTab, isMiniMode, lockWindow, showSoundSanctuaryDialog, showSpotifyByokDialog, showBiliDialog) {
+        if (activeTab != TAB_NOW_PLAYING || isMiniMode || lockWindow ||
+            showSoundSanctuaryDialog || showSpotifyByokDialog || showBiliDialog) season.cancel()
+    }
     val isFloatingLyricsOpen by SpatialPlaybackStateBus.isFloatingLyricsOpen.collectAsState()
     val isCinemaDimmed by SpatialPlaybackStateBus.isCinemaDimmed.collectAsState()
+    val lightfieldIntensity by SpatialPlaybackStateBus.lightfieldIntensity.collectAsState()
+    val showImmersiveLyrics by SpatialPlaybackStateBus.showImmersiveLyrics.collectAsState()
     val ambientState by AmbientSoundscapeEngine.state.collectAsState()
     val isSpotifyInstalled = remember(context) {
         runCatching { context.packageManager.getPackageInfo("com.spotify.music", 0); true }.getOrDefault(false)
@@ -210,8 +285,6 @@ fun WindowContainerScope.HomePage() {
 
     // Motion Canvas cover art & Bilingual lyrics toggles
     var motionCoverEnabled by AuraWindowSessionState.motionCoverEnabledState
-    var canvasStream by remember { mutableStateOf<ResolvedVideoStream?>(null) }
-    var isLoadingCanvas by remember { mutableStateOf(false) }
     var bilingualEnabled by AuraWindowSessionState.bilingualEnabledState
 
     // High-res upgraded artwork & lyrics for active track
@@ -248,6 +321,7 @@ fun WindowContainerScope.HomePage() {
     // Video / MV Cinema state
     var mvSearchInput by remember { mutableStateOf("") }
     var mvItems by remember { mutableStateOf<List<MusicVideoItem>>(emptyList()) }
+    var mvRequest by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var isLoadingMvList by remember { mutableStateOf(false) }
     var selectedMv by remember { mutableStateOf<MusicVideoItem?>(null) }
     var activeVideoStream by remember { mutableStateOf<ResolvedVideoStream?>(null) }
@@ -264,64 +338,102 @@ fun WindowContainerScope.HomePage() {
     val activeAlbum = if (isDirectMode) directState.currentTrack?.album.orEmpty() else mediaState.album
     val activeDurationMs = if (isDirectMode) directState.durationMs else mediaState.durationMs
     val activeIsPlaying = if (isDirectMode) directState.isPlaying else mediaState.isPlaying
-    val activeTrackKey = "${if (isDirectMode) "D" else "S"}|${activeTitle.trim()}|${activeArtist.trim()}"
+    val activeTrackKey = stageTrack(directState,mediaState)?.key.orEmpty()
+    val catalogTrackKey = "${if (isDirectMode) "D" else mediaState.packageName}|${activeTitle.trim()}|${activeArtist.trim()}"
+    val currentLyrics = lyricsPayload?.takeIf { it.trackKey == activeTrackKey }
+
+    val externalCoverFor = bindPlayerCover(tide, directEngine, mediaBridge)
+    val externalCover = externalCoverFor(mediaState)
+    val coverKey = currentCover(directState,mediaState)?.key.orEmpty()
+    DisposableEffect(tide,directEngine,mediaBridge,externalCoverFor){
+        tide.coverProvider = {
+            val local = directEngine.state.value
+            val remote = mediaBridge.state.value
+            val cover = currentCover(local,remote)
+            if (cover == null || local.isActive || cover.poster != null) cover
+            else cover.copy(poster = externalCoverFor(remote))
+        }
+        tide.remainingMs = {
+            val direct=directEngine.state.value
+            val media=mediaBridge.state.value
+            val duration=if(direct.isActive)direct.durationMs else media.durationMs
+            val at=if(direct.isActive)direct.positionMs else media.currentPositionMs()
+            if(duration<=0L || at<0L) -1L else (duration-at).coerceAtLeast(0L)
+        }
+        onDispose { tide.coverProvider=null;tide.remainingMs=null }
+    }
 
     fun showToast(msg: String) {
         toastText = msg
     }
 
+    // One owner for search, item selection, resolution and quality changes.
+    // A late response to a previous intent may never start a different video.
+    fun stopMvRequest() {
+        mvRequest?.cancel()
+        mvRequest = null
+        isLoadingMvList = false
+        isResolvingStream = false
+        activeVideoStream = null
+        mvError = null
+    }
+
     fun openMvForQuery(query: String, matchedKey: String = "") {
         val clean = query.trim()
-        if (clean.isBlank()) return
-        mvSearchInput = clean
-        if (matchedKey.isNotBlank()) lastMvMatchedTrackKey = matchedKey
         activeTab = TAB_VIDEO
-        scope.launch {
-            isLoadingMvList = true
-            mvError = null
-            mvInitialSeekMs = 0L
-            mvLivePositionMs = 0L
-            val list = MusicCatalogRepository.searchMusicVideos(clean)
+        stopMvRequest()
+        mvSearchInput = clean
+        lastMvMatchedTrackKey = matchedKey
+        selectedMv = null
+        mvItems = emptyList()
+        mvInitialSeekMs = 0L
+        mvLivePositionMs = 0L
+        if (clean.isBlank()) {
+            showToast("请先输入歌名或歌手")
+            return
+        }
+        if (SourcePolicy.bilibiliMvEnabled) BilibiliAuthManager.init(context)
+        isLoadingMvList = true
+        mvRequest = scope.launch {
+            val list = try {
+                MusicCatalogRepository.searchMusicVideos(clean)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                emptyList()
+            }
+            currentCoroutineContext().ensureActive()
+            if (activeTab != TAB_VIDEO) return@launch
             mvItems = list
             isLoadingMvList = false
-            val first = list.firstOrNull()
-            if (first != null) {
-                selectedMv = first
-                isResolvingStream = true
-                activeVideoStream = null
-                val stream = MusicCatalogRepository.resolveVideoStream(first, preferredQn = preferredMvQn)
-                isResolvingStream = false
-                if (stream != null) {
-                    activeVideoStream = stream
-                } else {
-                    mvError = if (SourcePolicy.experimentalEnabled) "主源解析受限，请点右侧其他 MV 源" else "暂无可用 MV 预览"
-                }
-            } else {
-                selectedMv = null
-                activeVideoStream = null
-                mvError = if (SourcePolicy.experimentalEnabled) "未找到相关 MV，可以精简歌名再搜" else "暂无可用 MV 预览"
-            }
+            // Wait for an explicit choice. The first match may be a cover or live version.
+            if (list.isEmpty()) mvError = "没有可用的 MV，请检查网络或换个关键词"
         }
     }
 
     fun selectAndPlayMv(item: MusicVideoItem, qn: Int = preferredMvQn, preservePosition: Boolean = false) {
+        if (activeTab != TAB_VIDEO || mvItems.none { it.id == item.id }) return
         val sameItem = selectedMv?.id == item.id
         val resumeAt = if (preservePosition && sameItem) mvLivePositionMs else 0L
+        stopMvRequest()
         selectedMv = item
         preferredMvQn = qn
         mvInitialSeekMs = resumeAt
         if (!preservePosition || !sameItem) mvLivePositionMs = 0L
-        scope.launch {
-            isResolvingStream = true
-            mvError = null
-            activeVideoStream = null
-            val stream = MusicCatalogRepository.resolveVideoStream(item, preferredQn = qn)
-            isResolvingStream = false
-            if (stream != null) {
-                activeVideoStream = stream
-            } else {
-                mvError = if (SourcePolicy.experimentalEnabled) "该源暂不可用，请重试或换一条 MV" else "暂无可用 MV 预览"
+        isResolvingStream = true
+        mvRequest = scope.launch {
+            val stream = try {
+                MusicCatalogRepository.resolveVideoStream(item, preferredQn = qn)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
             }
+            currentCoroutineContext().ensureActive()
+            if (activeTab != TAB_VIDEO || selectedMv?.id != item.id) return@launch
+            isResolvingStream = false
+            activeVideoStream = stream
+            if (stream == null) mvError = "该视频暂时无法播放，请重试或选择其他版本"
         }
     }
 
@@ -349,7 +461,7 @@ fun WindowContainerScope.HomePage() {
      * Zero-popup background playback chain for any Spotify track/playlist:
      * 1. Spotify Connect Web API directly (0 popup, instant lossless switch on background Spotify)
      * 2. If Spotify is sleeping / not yet registered on Connect: silently wake SpotifyService in
-     *    background via AudioManager media key / ACTION_MEDIA_BUTTON (ZERO 2D Activity window!)
+     *    background via a Spotify-only ACTION_MEDIA_BUTTON (ZERO 2D Activity window!)
      *    and poll Spotify Connect until the background headset device registers (~1-3s), then switch!
      * 3. Last resort only if Spotify was force-stopped by OS or user is not logged in to Spotify API.
      */
@@ -369,19 +481,22 @@ fun WindowContainerScope.HomePage() {
                 contextUri = contextUri,
                 offsetUri = if (!contextUri.isNullOrBlank()) offsetUri else null
             )
+            currentCoroutineContext().ensureActive()
             if (res == SpotifyConnectResult.Success) {
                 return
             }
 
             // Level 2: Silently wake background SpotifyService (NO 2D window!) & wait for Connect device
             if (res == SpotifyConnectResult.NoActiveDevice) {
-                if (mediaBridge.hasSpotifySession()) {
-                    mediaBridge.resumePlayback()
+                mediaBridge.refreshSessions()
+                val hadSession = mediaBridge.hasSpotifySession()
+                if (hadSession) {
+                    mediaBridge.resumeSpotifyPlayback()
                 } else {
                     mediaBridge.wakeSpotifyInBackgroundSilently()
                 }
-                for (attempt in 0 until 9) {
-                    delay(450L)
+                for (attempt in 0 until 6) {
+                    delay(400L)
                     mediaBridge.refreshSessions()
                     val retryRes = SpotifyApiClient.playViaConnect(
                         context = context,
@@ -389,14 +504,31 @@ fun WindowContainerScope.HomePage() {
                         contextUri = contextUri,
                         offsetUri = if (!contextUri.isNullOrBlank()) offsetUri else null
                     )
+                    currentCoroutineContext().ensureActive()
                     if (retryRes == SpotifyConnectResult.Success) {
                         return
                     }
                 }
+                // Level 2.5: Background Spotify MediaSession is alive -> control via TransportControls (ZERO 2D window!)
+                if (mediaBridge.hasSpotifySession() && title.isNotBlank()) {
+                    if (mediaBridge.playInSpotifyBackground(title, artist, allowActivityFallback = false)) {
+                        return
+                    }
+                }
+            }
+        } else {
+            // Guest/unlinked mode: still try pure-background Spotify MediaSession first before opening any window
+            mediaBridge.refreshSessions()
+            if (mediaBridge.hasSpotifySession() && title.isNotBlank()) {
+                if (mediaBridge.playInSpotifyBackground(title, artist, allowActivityFallback = false)) {
+                    return
+                }
             }
         }
 
-        // Level 3: Fallback if OS force-stopped Spotify or guest mode
+        // Level 3: Last resort only when Spotify process was cold-killed by OS (one-time wakeup)
+        currentCoroutineContext().ensureActive()
+        showToast("正在唤醒 Spotify，开始播放后直接关掉它的窗口即可一直后台听")
         mediaBridge.playSpotifyUriAndReturn("$fallbackUri:play")
     }
 
@@ -405,6 +537,7 @@ fun WindowContainerScope.HomePage() {
         queue: List<CatalogTrack>,
         contextUri: String? = null,
     ) {
+        mediaBridge.cancelSpotifyDispatch()
         // 1. Bundled licensed demo or user's local SAF audio -> always play directly with Spatial DSP
         if (!track.localUri.isNullOrBlank()) {
             directEngine.playTrack(track, queue)
@@ -429,7 +562,7 @@ fun WindowContainerScope.HomePage() {
                             .forEach { add(it) }
                     }
                 }
-                scope.launch {
+                mediaBridge.launchSpotifyPlayback(scope) {
                     dispatchSpotifySilently(
                         trackUris = queueUris,
                         contextUri = contextUri,
@@ -441,7 +574,7 @@ fun WindowContainerScope.HomePage() {
                 }
             } else {
                 // Catalog / discovery track without spotifyUri -> resolve on Spotify API or background Spotify search
-                scope.launch {
+                mediaBridge.launchSpotifyPlayback(scope) {
                     val resolvedUri = if (spotifyAccount.isConnected) {
                         val query = listOf(track.title, track.artist)
                             .filter { it.isNotBlank() }
@@ -451,6 +584,7 @@ fun WindowContainerScope.HomePage() {
                             ?.spotifyUri
                     } else null
 
+                    currentCoroutineContext().ensureActive()
                     if (!resolvedUri.isNullOrBlank()) {
                         dispatchSpotifySilently(
                             trackUris = listOf(resolvedUri),
@@ -469,7 +603,12 @@ fun WindowContainerScope.HomePage() {
                                 if (mediaBridge.hasSpotifySession()) break
                             }
                         }
-                        val ok = mediaBridge.playInSpotifyBackground(track.title, track.artist, track.album)
+                        val ok = mediaBridge.playInSpotifyBackground(
+                            track.title,
+                            track.artist,
+                            track.album,
+                            allowActivityFallback = !mediaBridge.hasSpotifySession()
+                        )
                         if (!ok) {
                             showToast("未找到 Spotify 对应曲目，请检查 Spotify 是否已登录")
                         }
@@ -518,7 +657,7 @@ fun WindowContainerScope.HomePage() {
             return
         }
         directEngine.deactivate()
-        scope.launch {
+        mediaBridge.launchSpotifyPlayback(scope) {
             dispatchSpotifySilently(
                 contextUri = playlistUri,
                 fallbackUri = playlistUri,
@@ -551,11 +690,22 @@ fun WindowContainerScope.HomePage() {
         }
     }
 
-    fun toggleCinemaDimming(forceTarget: Boolean? = null) {
+    LaunchedEffect(tide.visible) {
+        if (tide.visible && SpatialPlaybackStateBus.isFloatingLyricsOpen.value) toggleFloatingLyricsWindow()
+    }
+
+    fun toggleCinemaDimming(
+        forceTarget: Boolean? = null,
+        fromMini: Boolean = false,
+        restorePreviousWindow: Boolean = true,
+    ) {
         val target = forceTarget ?: !SpatialPlaybackStateBus.isCinemaDimmed.value
         if (target == SpatialPlaybackStateBus.isCinemaDimmed.value) return
         scope.launch {
             if (target) {
+                showSoundSanctuaryDialog = false
+                isMvFullscreen = false
+                val wasMini = fromMini || isMiniMode
                 val openResult = runCatching {
                     spatialNavigator.openStage(
                         SpatialPlaybackStateBus.CINEMA_DIM_STAGE_ID,
@@ -566,16 +716,31 @@ fun WindowContainerScope.HomePage() {
                 }.onFailure { e ->
                     android.util.Log.w("AuraSpatial", "openStage cinema dim failed", e)
                 }.getOrNull()
-                android.util.Log.i("AuraSpatial", "openStage cinema dim result=$openResult")
+                android.util.Log.i("AuraSpatial", "openStage room lightfield result=$openResult")
                 if (openResult is OpenStageResult.Allowed) {
+                    enteredImmersiveFromMini = wasMini
+                    miniShowOverlay = false
+                    isMiniMode = false
+                    activeTab = TAB_NOW_PLAYING
                     SpatialPlaybackStateBus.setCinemaDimmed(true)
                 } else {
-                    showToast("开启沉浸暗场失败，请重试")
+                    showToast("开启全房光影失败，请重试")
                 }
             } else {
                 runCatching { spatialNavigator.closeStage() }
                     .onFailure { e -> android.util.Log.w("AuraSpatial", "closeStage failed", e) }
                 SpatialPlaybackStateBus.setCinemaDimmed(false)
+                if (restorePreviousWindow) {
+                    if (enteredImmersiveFromMini) {
+                        enteredImmersiveFromMini = false
+                        isMiniMode = true
+                        miniShowOverlay = false
+                    } else {
+                        restoringFullWindow = true
+                    }
+                } else {
+                    enteredImmersiveFromMini = false
+                }
             }
         }
     }
@@ -594,7 +759,7 @@ fun WindowContainerScope.HomePage() {
             AmbientSoundscapeEngine.selectScene(AmbientScene.RAIN)
         }
         if (SpatialPlaybackStateBus.isCinemaDimmed.value) {
-            toggleCinemaDimming(forceTarget = false)
+            toggleCinemaDimming(forceTarget = false, restorePreviousWindow = false)
         }
         if (!SpatialPlaybackStateBus.isFloatingLyricsOpen.value) {
             toggleFloatingLyricsWindow()
@@ -634,23 +799,17 @@ fun WindowContainerScope.HomePage() {
         DebugBridge.attachMediaBridge(mediaBridge)
         DebugBridge.onSelectTab = { idx ->
             isMvFullscreen = false
-            activeTab = idx.coerceIn(0, 3)
+            activeTab = idx.coerceIn(0, TAB_LIBRARY)
         }
         DebugBridge.onSelectSubPanel = { idx -> nowPlayingRightPanel = idx.coerceIn(0, 1) }
         DebugBridge.onSearchQuery = { q ->
             activeTab = TAB_SEARCH
             performTrackSearch(q)
         }
-        DebugBridge.onOpenMv = {
-            val q = listOf(activeTitle, activeArtist)
-                .filter { it.isNotBlank() && it != "等待播放曲目" }
-                .joinToString(" ")
-                .ifBlank { "周杰伦 晴天" }
-            openMvForQuery(q)
-        }
+        DebugBridge.onOpenMv = {}
         DebugBridge.onToggleMotion = { motionCoverEnabled = !motionCoverEnabled }
         DebugBridge.onToggleBilingual = { bilingualEnabled = !bilingualEnabled }
-        DebugBridge.onToggleMvFullscreen = { isMvFullscreen = !isMvFullscreen }
+        DebugBridge.onToggleMvFullscreen = {}
         DebugBridge.onToggleMiniMode = {
             if (isMiniMode) {
                 isMiniMode = false
@@ -730,22 +889,32 @@ fun WindowContainerScope.HomePage() {
         LocalFolderPickerBridge.onFolderPicked = { treeUri ->
             scope.launch {
                 LocalMusicRepository.onTreeFolderSelected(context, treeUri)
+                if (!tide.target && !tide.visible) {
+                    openedCollection = OpenedCollection.LocalFolder
+                    activeTab = TAB_LIBRARY
+                }
             }
         }
         DebugBridge.onDumpState = {
             val energyNow = SpatialPlaybackStateBus.audioEnergy.value
             "tab=$activeTab mini=$isMiniMode miniOverlay=$miniShowOverlay mvFull=$isMvFullscreen biliDlg=$showBiliDialog " +
                 "sanctuaryDlg=$showSoundSanctuaryDialog soundstage=${directState.soundstageMode} ambient=${ambientState.scene}(${(ambientState.volume * 100).toInt()}%) " +
-                "pcmLive=${energyNow.isLivePcm} bass=${"%.2f".format(energyNow.bass)} beat=${"%.2f".format(energyNow.beatPulse)} " +
+                "pcmLive=${energyNow.isLivePcm}(src=${energyNow.sourceTag},visLive=${SystemAudioVisualizerBridge.confirmedLiveExternalAudio}) " +
+                "bass=${"%.2f".format(energyNow.bass)} beat=${"%.2f".format(energyNow.beatPulse)} flux=${"%.2f".format(energyNow.melodyFlux)} " +
                 "floatingLyrics=${SpatialPlaybackStateBus.isFloatingLyricsOpen.value} cinemaDim=${SpatialPlaybackStateBus.isCinemaDimmed.value} " +
                 "byokDlg=$showSpotifyByokDialog webApiLiked=$webApiLiked lyrics=${lyricsPayload?.lines?.size ?: 0}(synced=${lyricsPayload?.isSynced}) " +
                 "pos=${livePositionMs}ms dur=${activeDurationMs}ms view=${view.width}x${view.height}"
         }
+        // The optional stage only reads the selected session after an explicit tap.
         val focusListener = android.view.ViewTreeObserver.OnWindowFocusChangeListener { hasFocus ->
-            if (hasFocus) mediaBridge.refreshInteractiveState()
+            if (hasFocus) {
+                mediaBridge.refreshInteractiveState()
+                mediaBridge.refreshSessions()
+            }
         }
         view.viewTreeObserver.addOnWindowFocusChangeListener(focusListener)
         onDispose {
+            SystemAudioVisualizerBridge.stop()
             LocalFolderPickerBridge.onFolderPicked = null
             runCatching { view.viewTreeObserver.removeOnWindowFocusChangeListener(focusListener) }
             AmbientSoundscapeEngine.stop()
@@ -767,9 +936,6 @@ fun WindowContainerScope.HomePage() {
         RemoteImageCache.init(context)
         LocalMusicRepository.initAndLoad(context)
         SpotifyApiClient.init(context)
-        if (SourcePolicy.experimentalEnabled) {
-            BilibiliAuthManager.init(context)
-        }
     }
 
     LaunchedEffect(restoringFullWindow) {
@@ -824,16 +990,18 @@ fun WindowContainerScope.HomePage() {
         }
     }
 
-    // Video tab entry auto-match (do NOT auto-start Spotify uninvited when leaving MV!)
+    // Opening the tab never looks up an arbitrary track or starts playback.
     LaunchedEffect(activeTab) {
-        if (activeTab != TAB_VIDEO) {
+        if (activeTab == TAB_VIDEO) {
+            if (SourcePolicy.bilibiliMvEnabled) BilibiliAuthManager.init(context)
+        } else {
             isMvFullscreen = false
-        } else if (mvItems.isEmpty() && !isLoadingMvList) {
-            val defaultQuery = listOf(activeTitle, activeArtist)
-                .filter { it.isNotBlank() && it != "等待播放曲目" }
-                .joinToString(" ")
-                .ifBlank { "周杰伦 晴天" }
-            openMvForQuery(defaultQuery, matchedKey = activeTrackKey)
+            stopMvRequest()
+            selectedMv = null
+            if (showBiliDialog) {
+                BilibiliAuthManager.cancelQrLogin()
+                showBiliDialog = false
+            }
         }
     }
 
@@ -853,92 +1021,141 @@ fun WindowContainerScope.HomePage() {
     }
 
     // Sync real Spotify Web API Liked status whenever track changes
-    LaunchedEffect(activeTrackKey, mediaState.mediaId, spotifyAccount.isConnected, isDirectMode) {
+    LaunchedEffect(catalogTrackKey, mediaState.mediaId, spotifyAccount.isConnected, isDirectMode) {
         webApiLiked = null
-        val spId = mediaState.mediaId.takeIf { !isDirectMode && it.contains("track:") }
+        val spId = mediaState.mediaId.takeIf { !isDirectMode && mediaState.packageName==SPOTIFY && it.contains("track:") }
         if (spotifyAccount.isConnected && spId != null) {
             webApiLiked = SpotifyApiClient.checkTrackSaved(context, spId)
         }
     }
 
-    LaunchedEffect(directState.artwork) {
-        directState.artwork?.let { bmp -> mediaBridge.updatePaletteFromBitmap(bmp) }
+    val missingArtist=activeArtist.isBlank() || (!isDirectMode &&
+            ((mediaState.packageName==SPOTIFY && activeArtist.equals("Spotify",true)) ||
+            (mediaState.packageName==NETEASE && activeArtist=="网易云音乐") ||
+            (mediaState.packageName==QISHUI && activeArtist=="汽水音乐")))
+    val covers=rememberMotionCovers(coverKey,activeTitle,activeArtist,
+        motionCoverEnabled && !missingArtist, isInteractive && !lockWindow &&
+            (activeTab==TAB_NOW_PLAYING || isMiniMode || isCinemaDimmed)) {
+        coverKey==tide.coverProvider?.invoke()?.key
     }
-
-    // Load Motion Canvas stream whenever track changes and Canvas mode is turned on
-    LaunchedEffect(activeTrackKey, motionCoverEnabled) {
-        if (!motionCoverEnabled || activeTitle.isBlank() || activeTitle == "等待播放曲目") {
-            canvasStream = null
-            isLoadingCanvas = false
-            return@LaunchedEffect
-        }
-        isLoadingCanvas = true
-        canvasStream = null
-        val resolved = MusicCatalogRepository.resolveCanvasVideoStream(activeTitle, activeArtist)
-        canvasStream = resolved
-        isLoadingCanvas = false
-    }
+    val canvasStream=covers.stream
 
     // Upgrade artwork + fetch clean synced lyrics (decoupled from bilingualEnabled so toggling "译" NEVER flashes loading!)
-    LaunchedEffect(activeTrackKey, mediaState.hasActiveSession, isDirectMode) {
+    LaunchedEffect(catalogTrackKey, mediaState.hasActiveSession, isDirectMode, mediaState.packageName) {
+        highResArtwork = null
         if ((!isDirectMode && !mediaState.hasActiveSession) || activeTitle.isBlank() || activeTitle == "等待播放曲目") {
-            highResArtwork = null
-            lyricsPayload = null
             return@LaunchedEffect
         }
-        if (!isDirectMode) {
+        if (!isDirectMode && !supportedPlayer(mediaState.packageName)) {
             launch {
                 val spUrl = mediaState.highResArtworkUrl
                 val spBmp = if (!spUrl.isNullOrBlank()) RemoteImageCache.load(spUrl, maxDim = 900) else null
                 if (spBmp != null) {
                     highResArtwork = spBmp
-                    mediaBridge.updatePaletteFromBitmap(spBmp)
                 } else {
                     val appleUrl = MusicCatalogRepository.lookupHighResArtworkUrl(activeTitle, activeArtist, activeAlbum)
                     if (!appleUrl.isNullOrBlank()) {
                         val bmp = RemoteImageCache.load(appleUrl, maxDim = 900)
                         if (bmp != null) {
                             highResArtwork = bmp
-                            mediaBridge.updatePaletteFromBitmap(bmp)
                         }
                     }
                 }
             }
         }
-        launch {
-            if (directState.isActive && directState.currentTrack?.source == "Bundled") {
-                lyricsPayload = LyricsPayload(
-                    trackKey = activeTrackKey,
-                    lines = emptyList(),
-                    isSynced = false,
-                    isInstrumental = true,
-                    source = "Bundled"
-                )
-                isLoadingLyrics = false
-                return@launch
+    }
+
+    // The desktop's frame clock may be suspended in the Stage. Subscribe to
+    // the same playback state flows that own the transport, not to recomposition.
+    // Cancel an in-flight lookup on a song change and never carry stale words.
+    LaunchedEffect(tide, directEngine, mediaBridge) {
+        combine(directEngine.state, mediaBridge.state) { direct, remote -> stageTrack(direct, remote) }
+            .distinctUntilChanged()
+            .onEach { track ->
+                tide.trackLabel = track?.let { listOf(it.title,it.artist).filter(String::isNotBlank).joinToString("  ·  ") }.orEmpty()
+                if(track?.key != lyricsPayload?.trackKey) { tide.dustCue=null; tide.lyricLine = "" }
             }
-            isLoadingLyrics = true
-            val base = MusicCatalogRepository.fetchLyrics(
-                trackKey = activeTrackKey,
-                title = activeTitle,
-                artist = activeArtist,
-                album = activeAlbum,
-                durationMs = activeDurationMs
-            )
-            lyricsPayload = base
-            isLoadingLyrics = false
-            if (bilingualEnabled && base.lines.isNotEmpty()) {
-                val translatedLines = MusicCatalogRepository.translateLyricsToChinese(activeTrackKey, base.lines)
-                if (lyricsPayload?.trackKey == activeTrackKey) {
-                    lyricsPayload = base.copy(lines = translatedLines)
+            .distinctUntilChangedBy { it?.key }
+            .collectLatest { track ->
+                tide.dustCue=null
+                tide.lyricLine = ""
+                lyricsPayload = null
+                isLoadingLyrics = false
+                if(track==null) return@collectLatest
+                if(track.bundled){
+                    lyricsPayload = LyricsPayload(track.key, emptyList(), false, true, "Bundled")
+                    return@collectLatest
+                }
+                isLoadingLyrics = true
+                try {
+                    // Let a burst of partial notifications settle before issuing
+                    // a lookup. A parked player may have no composition frames.
+                    if (!track.source.startsWith("D:")) delay(200L)
+                    val latest=stageTrack(directEngine.state.value, mediaBridge.state.value)
+                        ?.takeIf { it.key == track.key } ?: return@collectLatest
+                    val base=MusicCatalogRepository.fetchLyrics(
+                        latest.key,latest.title,latest.artist,latest.album,latest.durationMs
+                    )
+                    currentCoroutineContext().ensureActive()
+                    if (stageTrack(directEngine.state.value,mediaBridge.state.value)?.key == base.trackKey)
+                        lyricsPayload=base
+                } catch(e: Exception){
+                    currentCoroutineContext().ensureActive()
+                    // Missing lyrics must not prevent playback or subsequent lookups.
+                } finally {
+                    isLoadingLyrics=false
                 }
             }
+    }
+    // Independently of the desktop frame clock and the audio-analysis clock.
+    // This reads the existing sheet only. Never start a lookup from the Stage.
+    LaunchedEffect(tide, directEngine, mediaBridge) {
+        while (true) {
+            if (!tide.visible || !tide.target) {
+                tide.dustCue=null
+                tide.lyricLine = ""
+                delay(160L)
+                continue
+            }
+            val direct = directEngine.state.value
+            val media = mediaBridge.state.value
+            val track = stageTrack(direct, media)
+            val sheet = lyricsPayload?.takeIf { it.trackKey == track?.key }
+            tide.lyricHint = when {
+                track == null -> "需先同步当前曲目"
+                isLoadingLyrics -> "正在读取歌词"
+                sheet?.isInstrumental == true -> "纯音乐"
+                sheet?.isSynced != true || sheet.lines.isEmpty() -> "暂无同步歌词"
+                else -> ""
+            }
+            if (!tide.lyricsVisible || tide.lyricHint.isNotEmpty()) {
+                tide.dustCue=null
+                tide.lyricLine = ""
+                delay(125L)
+                continue
+            }
+            val position = if (direct.isActive) directEngine.lyricPositionMs() else media.currentPositionMs()
+            tide.dustTime = position
+            tide.lyricAtNs = android.os.SystemClock.elapsedRealtimeNanos()
+            tide.lyricRunning = if (direct.isActive) direct.isPlaying else media.isPlaying
+            val targetCue = nebulaWindow(sheet,track?.key,position,track?.durationMs ?: 0L)
+            if (targetCue != tide.dustCue) {
+                tide.dustFollowing = targetCue?.preload.orEmpty()
+                tide.dustCue = targetCue
+            }
+            tide.lyricLine = nebulaLine(sheet, track?.key, position, track?.durationMs ?: 0L) { age, span ->
+                tide.lyricAgeMs = age
+                tide.lyricSpanMs = span
+                tide.lyricAtNs = android.os.SystemClock.elapsedRealtimeNanos()
+                tide.lyricRunning = if (direct.isActive) direct.isPlaying else media.isPlaying
+            }
+            delay(if (direct.isActive && direct.isPlaying || !direct.isActive && media.isPlaying) 40L else 100L)
         }
     }
 
     // Lazily translate already-loaded lyrics when user turns "译" ON (zero reload / zero flicker!)
-    LaunchedEffect(bilingualEnabled, lyricsPayload?.trackKey) {
-        val cur = lyricsPayload ?: return@LaunchedEffect
+    LaunchedEffect(bilingualEnabled, currentLyrics?.trackKey) {
+        val cur = currentLyrics ?: return@LaunchedEffect
         if (!bilingualEnabled || cur.lines.isEmpty()) return@LaunchedEffect
         if (cur.lines.any { !it.translation.isNullOrBlank() }) return@LaunchedEffect
         val translatedLines = MusicCatalogRepository.translateLyricsToChinese(cur.trackKey, cur.lines)
@@ -969,39 +1186,60 @@ fun WindowContainerScope.HomePage() {
         }
     }
 
-    val isIdleNowPlaying = !isDirectMode &&
-        (!mediaState.hasActiveSession || activeTitle.isBlank() || activeTitle == "等待播放曲目")
+    val noTitle = !mediaState.hasActiveSession || activeTitle.isBlank() || activeTitle == "等待播放曲目"
+    val waitingExternal = !isDirectMode && noTitle && supportedPlayer(mediaState.packageName)
+    val isIdleNowPlaying = !isDirectMode && !waitingExternal && noTitle
+
+    // Do not fill empty fields of a remote session from an unrelated preview.
+    val secondaryTitle = when {
+        waitingExternal -> mediaState.sourceName
+        isIdleNowPlaying -> quickStartTracks.firstOrNull()?.title ?: context.getString(com.taka.auravinyl.R.string.app_name)
+        else -> activeTitle.ifBlank { context.getString(com.taka.auravinyl.R.string.app_name) }
+    }
+    val secondaryArtist = when {
+        waitingExternal && !mediaState.hasListenerPermission -> "选择「同步封面」可显示曲名和歌手"
+        waitingExternal -> "等待播放器提供曲目信息"
+        isIdleNowPlaying -> quickStartTracks.firstOrNull()?.artist.orEmpty()
+        else -> activeArtist
+    }
 
     val idlePreviewArtwork = if (isIdleNowPlaying) {
         val firstTrack = quickStartTracks.firstOrNull()
         if (firstTrack != null) rememberTrackArtworkBitmap(firstTrack, maxDim = 640) else null
     } else null
 
-    LaunchedEffect(idlePreviewArtwork, isIdleNowPlaying) {
-        if (isIdleNowPlaying && idlePreviewArtwork != null) {
-            mediaBridge.updatePaletteFromBitmap(idlePreviewArtwork)
-        }
-    }
-
     val displayArtwork = when {
         isDirectMode -> directState.artwork
         isIdleNowPlaying -> idlePreviewArtwork ?: mediaState.artwork
+        supportedPlayer(mediaState.packageName) -> externalCover ?: mediaState.artwork
         else -> highResArtwork ?: mediaState.artwork
     }
-    val accentColor by animateColorAsState(mediaState.palette.accent, tween(900), label = "uiAccent")
+    // A preview, local file or downloaded image belongs to the displayed
+    // surface, never to the background controller's artwork cache.
+    val alternate = isDirectMode || isIdleNowPlaying || displayArtwork !== mediaState.artwork
+    val displayPalette = if (alternate) {
+        var palette by remember(mediaBridge, displayArtwork) { mutableStateOf(AmbientPalette()) }
+        LaunchedEffect(mediaBridge, displayArtwork) {
+            if (displayArtwork != null) {
+                palette = withContext(Dispatchers.Default) { mediaBridge.paletteForDisplay(displayArtwork) }
+            }
+        }
+        palette
+    } else mediaState.palette
+    val accentColor by animateColorAsState(displayPalette.accent, tween(900), label = "uiAccent")
 
     // Sync real-time snapshot & transport actions to Shared Space Floating Lyrics Window
     LaunchedEffect(
         activeTrackKey,
-        activeTitle,
-        activeArtist,
+        secondaryTitle,
+        secondaryArtist,
         displayArtwork,
-        mediaState.palette,
+        displayPalette,
         activeIsPlaying,
         isIdleNowPlaying,
         livePositionMs,
         activeDurationMs,
-        lyricsPayload,
+        currentLyrics,
         isLoadingLyrics,
         bilingualEnabled,
         isCinemaDimmed
@@ -1009,15 +1247,15 @@ fun WindowContainerScope.HomePage() {
         SpatialPlaybackStateBus.publish(
             SpatialNowPlayingSnapshot(
                 trackKey = activeTrackKey,
-                title = activeTitle.ifBlank { quickStartTracks.firstOrNull()?.title ?: "Aura Music" },
-                artist = activeArtist.ifBlank { quickStartTracks.firstOrNull()?.artist ?: mediaState.sourceName },
+                title = secondaryTitle,
+                artist = secondaryArtist,
                 artwork = displayArtwork,
-                palette = mediaState.palette,
+                palette = displayPalette,
                 isPlaying = activeIsPlaying,
                 isIdle = isIdleNowPlaying,
                 livePositionMs = livePositionMs,
                 durationMs = activeDurationMs,
-                lyricsPayload = lyricsPayload,
+                lyricsPayload = currentLyrics,
                 isLoadingLyrics = isLoadingLyrics,
                 bilingualEnabled = bilingualEnabled,
                 isCinemaDimmed = isCinemaDimmed,
@@ -1025,30 +1263,45 @@ fun WindowContainerScope.HomePage() {
         )
     }
 
-    DisposableEffect(isDirectMode, isIdleNowPlaying, quickStartTracks) {
-        SpatialPlaybackStateBus.onTogglePlay = {
+    DisposableEffect(isDirectMode, isIdleNowPlaying, quickStartTracks, waitingExternal, mediaState.packageName, mediaState.hasActiveSession) {
+        val togglePlay: () -> Unit = {
             when {
-                isDirectMode -> directEngine.togglePlayPause()
+                waitingExternal && !mediaState.hasActiveSession -> mediaBridge.openSourceApp(mediaState.packageName)
+                        isDirectMode -> directEngine.togglePlayPause()
                 isIdleNowPlaying && quickStartTracks.isNotEmpty() -> {
                     playCatalogTrackInSpace(quickStartTracks.first(), quickStartTracks)
                 }
                 else -> mediaBridge.togglePlayPause()
             }
         }
-        SpatialPlaybackStateBus.onPrev = {
+        val previous: () -> Unit = {
             if (isDirectMode) directEngine.skipPrevious() else mediaBridge.skipPrevious()
         }
-        SpatialPlaybackStateBus.onNext = {
+        val next: () -> Unit = {
             if (isDirectMode) directEngine.skipNext() else mediaBridge.skipNext()
         }
-        SpatialPlaybackStateBus.onToggleBilingual = {
+        val toggleBilingual: () -> Unit = {
             bilingualEnabled = !bilingualEnabled
         }
-        onDispose {}
+        with(SpatialPlaybackStateBus) {
+            onTogglePlay = togglePlay
+            onPrev = previous
+            onNext = next
+            onToggleBilingual = toggleBilingual
+        }
+        onDispose {
+            // A replacement window may already have published its own controls.
+            with(SpatialPlaybackStateBus) {
+                if (onTogglePlay === togglePlay) onTogglePlay = null
+                if (onPrev === previous) onPrev = null
+                if (onNext === next) onNext = null
+                if (onToggleBilingual === toggleBilingual) onToggleBilingual = null
+            }
+        }
     }
 
-    // --- PICO Spatial Top Floating TabBar Ornament (hidden in silent Mini Cover Mode) ---
-    if (!isMiniMode) {
+    // --- PICO Spatial Top Floating TabBar Ornament (hidden in silent Mini Cover & Immersive Lightfield Mode) ---
+    if (!isMiniMode && !isCinemaDimmed && !lockWindow) {
         TabBar {
             item(
                 selected = activeTab == TAB_NOW_PLAYING,
@@ -1095,24 +1348,12 @@ fun WindowContainerScope.HomePage() {
                 },
                 supportContent = { Text("歌单队列") }
             )
-            item(
-                selected = activeTab == TAB_VIDEO,
-                onClick = { activeTab = TAB_VIDEO },
-                mainContent = {
-                    AuraIcon(
-                        AuraIconKind.Video,
-                        tint = if (activeTab == TAB_VIDEO) Color.White else Color.White.copy(alpha = 0.68f),
-                        size = 20.dp
-                    )
-                },
-                supportContent = { Text("MV 影院") }
-            )
         }
     }
 
     // --- PICO Spatial Bottom Floating Mini-Player Toolbar ---
-    // Only shown on Search & Library tabs (NEVER on Now Playing or MV Cinema so two play buttons never fight!)
-    if (!isMiniMode && !isMvFullscreen && activeTab != TAB_NOW_PLAYING && activeTab != TAB_VIDEO) {
+    // Only shown on Search & Library tabs (NEVER on Now Playing, MV Cinema, Mini, or Immersive Lightfield!)
+    if (!isMiniMode && !lockWindow && !isCinemaDimmed && !isMvFullscreen && activeTab != TAB_NOW_PLAYING && activeTab != TAB_VIDEO) {
         Toolbar(cornerSize = 32.dp) {
             Row(
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
@@ -1131,7 +1372,7 @@ fun WindowContainerScope.HomePage() {
                     ArtworkThumb(bitmap = displayArtwork, size = 40.dp, corner = 10.dp)
                     Column(modifier = Modifier.width(190.dp)) {
                         Text(
-                            text = activeTitle.ifBlank { "Aura Music" },
+                            text = activeTitle.ifBlank { context.getString(com.taka.auravinyl.R.string.app_name) },
                             color = Color.White,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Normal,
@@ -1176,8 +1417,30 @@ fun WindowContainerScope.HomePage() {
         }
     }
 
-    // --- Main Spatial Window Canvas (Dynamically Resizes Between 1180x660 Full & 340x340 Vision Pro Mini Cover!) ---
+    // --- Main Spatial Window Canvas (1180x660 Full <-> 340x340 Mini Cover <-> 700x690 Centered Immersive Lightfield!) ---
+    // A transparent resizable window still exposes the system's four resize handles.
+    // Lock to the user's actual panel size before the cover lifts, including on shells
+    // where the Stage and the player share a host and minimization is unavailable.
+
+    var playerSize by remember { mutableStateOf(IntSize.Zero) }
+    val density = LocalDensity.current
+    val hiddenPlayer by remember(tide) {
+        derivedStateOf {
+            tide.visible && tide.target && tide.cardAlpha <= .001f && tide.ramp == 1f && TideWindow.current?.refreshingCover != true
+        }
+    }
     val windowSizeModifier = when {
+        lockWindow && playerSize.width > 0 && playerSize.height > 0 -> {
+            val width = with(density) { playerSize.width.toDp() }
+            val height = with(density) { playerSize.height.toDp() }
+            Modifier.windowConstraints(minWidth = width, minHeight = height, maxWidth = width, maxHeight = height)
+        }
+        isCinemaDimmed -> Modifier.windowConstraints(
+            minWidth = 700.dp,
+            minHeight = 690.dp,
+            maxWidth = 700.dp,
+            maxHeight = 690.dp
+        )
         isMiniMode -> Modifier.windowConstraints(
             minWidth = 340.dp,
             minHeight = 340.dp,
@@ -1202,14 +1465,51 @@ fun WindowContainerScope.HomePage() {
         modifier = Modifier
             .fillMaxSize()
             .then(windowSizeModifier)
-            .clip(RoundedCornerShape(32.dp))
+            .onSizeChanged { if (!lockWindow) playerSize = it }
+            .then(if (isCinemaDimmed) Modifier else Modifier.clip(RoundedCornerShape(32.dp)))
     ) {
+        // Keep the audio owner and its observers. Remove the full player from the XR sightline.
+
+        if (isCinemaDimmed) {
+            ImmersiveLightfieldHeroView(
+                title = secondaryTitle,
+                artist = secondaryArtist,
+                artwork = displayArtwork,
+                palette = displayPalette,
+                isPlaying = activeIsPlaying,
+                isInteractive = isInteractive,
+                motionEnabled = motionCoverEnabled,
+                motionStream = canvasStream,
+                lyricsPayload = currentLyrics,
+                positionProvider = { livePositionMs },
+                bilingualEnabled = bilingualEnabled,
+                showLyrics = showImmersiveLyrics,
+                intensity = lightfieldIntensity,
+                onTogglePlay = {
+                    when {
+                        waitingExternal && !mediaState.hasActiveSession -> mediaBridge.openSourceApp(mediaState.packageName)
+                        isDirectMode -> directEngine.togglePlayPause()
+                        isIdleNowPlaying && quickStartTracks.isNotEmpty() -> {
+                            playCatalogTrackInSpace(quickStartTracks.first(), quickStartTracks)
+                        }
+                        else -> mediaBridge.togglePlayPause()
+                    }
+                },
+                onPrev = { if (isDirectMode) directEngine.skipPrevious() else mediaBridge.skipPrevious() },
+                onNext = { if (isDirectMode) directEngine.skipNext() else mediaBridge.skipNext() },
+                onToggleShowLyrics = { SpatialPlaybackStateBus.setShowImmersiveLyrics(!showImmersiveLyrics) },
+                onCycleIntensity = { SpatialPlaybackStateBus.cycleLightfieldIntensity() },
+                onExitImmersive = { toggleCinemaDimming(forceTarget = false) }
+            )
+            return@Box
+        }
+
         if (isMiniMode) {
             MiniCoverStage(
-                title = activeTitle.ifBlank { quickStartTracks.firstOrNull()?.title ?: "Aura Music" },
-                artist = activeArtist.ifBlank { quickStartTracks.firstOrNull()?.artist ?: mediaState.sourceName },
+                title = secondaryTitle,
+                artist = secondaryArtist,
                 artwork = displayArtwork,
-                palette = mediaState.palette,
+                palette = displayPalette,
                 isPlaying = activeIsPlaying,
                 isIdle = isIdleNowPlaying,
                 isInteractive = isInteractive,
@@ -1222,6 +1522,7 @@ fun WindowContainerScope.HomePage() {
                 onSetVolume = { mediaBridge.setVolumeFraction(it) },
                 onTogglePlay = {
                     when {
+                        waitingExternal && !mediaState.hasActiveSession -> mediaBridge.openSourceApp(mediaState.packageName)
                         isDirectMode -> directEngine.togglePlayPause()
                         isIdleNowPlaying && quickStartTracks.isNotEmpty() -> {
                             playCatalogTrackInSpace(quickStartTracks.first(), quickStartTracks)
@@ -1233,11 +1534,12 @@ fun WindowContainerScope.HomePage() {
                 onNext = { if (isDirectMode) directEngine.skipNext() else mediaBridge.skipNext() },
                 isFloatingLyricsOpen = isFloatingLyricsOpen,
                 onToggleFloatingLyrics = { toggleFloatingLyricsWindow() },
+                onEnterImmersiveLightfield = { toggleCinemaDimming(forceTarget = true, fromMini = true) },
                 ambientScene = ambientState.scene,
                 onExpand = {
                     miniShowOverlay = false
                     if (SpatialPlaybackStateBus.isCinemaDimmed.value) {
-                        toggleCinemaDimming(forceTarget = false)
+                        toggleCinemaDimming(forceTarget = false, restorePreviousWindow = false)
                     }
                     isMiniMode = false
                     restoringFullWindow = true
@@ -1246,12 +1548,24 @@ fun WindowContainerScope.HomePage() {
             return@Box
         }
 
+        // Preserve the registered cover, player and texture owners. Do not place the
+        // hidden subtree, so none of its controls can participate in pointer hit tests.
+        Box(Modifier.fillMaxSize()
+            .disableSpatialHoverEffect(lockWindow)
+            .then(if (lockWindow) Modifier.clearAndSetSemantics {} else Modifier)
+            .layout { measurable, constraints ->
+                val panel = measurable.measure(constraints)
+                layout(panel.width, panel.height) {
+                    if (!hiddenPlayer) panel.place(0, 0)
+                }
+            }
+            .graphicsLayer { alpha = tide.cardAlpha }) {
         LiquidMeshAuroraBackdrop(
-            palette = mediaState.palette,
+            palette = displayPalette,
             isPlaying = activeIsPlaying,
             dimForVideo = activeTab == TAB_VIDEO,
             theaterDark = (activeTab == TAB_VIDEO && isMvFullscreen) || isCinemaDimmed,
-            isInteractive = isInteractive
+            isInteractive = isInteractive && !lockWindow
         )
 
         Box(
@@ -1273,24 +1587,52 @@ fun WindowContainerScope.HomePage() {
         Box(modifier = Modifier.fillMaxSize()) {
             when (activeTab) {
                 TAB_NOW_PLAYING -> NowPlayingScreen(
-                    mediaState = mediaState,
+                    tide = tide,
+                    season = season,
+                    onSource = { pkg ->
+                        if (supportedPlayer(pkg)) {
+                            season.cancel()
+                            mediaBridge.selectSource(pkg)
+                            if (directEngine.state.value.isActive) directEngine.deactivate()
+                            mediaBridge.refreshSessions()
+                        }
+                    },
+                    onLocal = {
+                        if (localMusic.localTracks.isNotEmpty()) {
+                            openedCollection = OpenedCollection.LocalFolder
+                            activeTab = TAB_LIBRARY
+                        } else if (!LocalFolderPickerBridge.pickFolder()) {
+                            showToast("暂无法打开系统文件选择器")
+                        }
+                    },
+                    onDemo = {
+                        openedCollection = OpenedCollection.BundledDemo
+                        activeTab = TAB_LIBRARY
+                    },
+                    syncCover = {
+                        if (!mediaBridge.openNotificationListenerSettings()) {
+                            showToast(context.getString(com.taka.auravinyl.R.string.media_ready_hint, context.getString(com.taka.auravinyl.R.string.app_name)))
+                        }
+                    },
+                    mediaState = if (alternate) mediaState.copy(palette = displayPalette) else mediaState,
                     directState = directState,
                     spotifyAccount = spotifyAccount,
                     quickStartTracks = quickStartTracks,
                     isIdleNowPlaying = isIdleNowPlaying,
-                    activeTitle = activeTitle,
-                    activeArtist = activeArtist,
+                    activeTitle = if(waitingExternal) secondaryTitle else activeTitle,
+                    activeArtist = if(waitingExternal) secondaryArtist else activeArtist,
                     activeAlbum = activeAlbum,
                     activeDurationMs = activeDurationMs,
                     activeIsPlaying = activeIsPlaying,
-                    isInteractive = isInteractive,
+                    isInteractive = isInteractive && !lockWindow,
                     suppressZDepth = showSoundSanctuaryDialog || showBiliDialog || showSpotifyByokDialog,
-                    activeTrackKey = activeTrackKey,
+                    activeTrackKey = coverKey,
                     isTrackLiked = webApiLiked ?: mediaState.isLiked,
-                    canToggleLike = !isIdleNowPlaying && (mediaState.likeAction != null || (spotifyAccount.isConnected && mediaState.mediaId.contains("track:"))),
+                    canToggleLike = !isIdleNowPlaying && (mediaState.likeAction != null || (mediaState.packageName==SPOTIFY && spotifyAccount.isConnected && mediaState.mediaId.contains("track:"))),
                     displayArtwork = displayArtwork,
                     motionCoverEnabled = motionCoverEnabled,
-                    isLoadingCanvas = isLoadingCanvas,
+                    isLoadingCanvas = covers.loading,
+                    covers = covers,
                     canvasStream = canvasStream,
                     onToggleMotionCover = {
                         motionCoverEnabled = !motionCoverEnabled
@@ -1304,6 +1646,8 @@ fun WindowContainerScope.HomePage() {
                     soundstageMode = directState.soundstageMode,
                     ambientState = ambientState,
                     onOpenSoundSanctuary = { showSoundSanctuaryDialog = true },
+                    isRoomLightfieldOn = isCinemaDimmed,
+                    onToggleRoomLightfield = { toggleCinemaDimming() },
                     onEnterCompanionMode = { enterSpaceCompanionMode(withRainAmbience = false) },
                     isLoadingQuickStart = isLoadingChannel && quickStartTracks.isEmpty(),
                     positionProvider = { livePositionMs },
@@ -1321,12 +1665,13 @@ fun WindowContainerScope.HomePage() {
                     },
                     rightPanel = nowPlayingRightPanel,
                     onSelectRightPanel = { nowPlayingRightPanel = it },
-                    lyricsPayload = lyricsPayload,
+                    lyricsPayload = currentLyrics,
                     isLoadingLyrics = isLoadingLyrics,
                     accentColor = accentColor,
                     onTogglePlay = {
                         when {
-                            isDirectMode -> directEngine.togglePlayPause()
+                            waitingExternal && !mediaState.hasActiveSession -> mediaBridge.openSourceApp(mediaState.packageName)
+                        isDirectMode -> directEngine.togglePlayPause()
                             isIdleNowPlaying && quickStartTracks.isNotEmpty() -> {
                                 playCatalogTrackInSpace(quickStartTracks.first(), quickStartTracks)
                             }
@@ -1340,7 +1685,7 @@ fun WindowContainerScope.HomePage() {
                         if (isDirectMode) directEngine.skipNext() else mediaBridge.skipNext()
                     },
                     onToggleLike = {
-                        val spId = mediaState.mediaId.takeIf { it.contains("track:") }
+                        val spId = mediaState.mediaId.takeIf { !isDirectMode && mediaState.packageName==SPOTIFY && it.contains("track:") }
                         if (spotifyAccount.isConnected && spId != null) {
                             val targetSave = !(webApiLiked ?: mediaState.isLiked)
                             webApiLiked = targetSave
@@ -1375,19 +1720,7 @@ fun WindowContainerScope.HomePage() {
                         if (isDirectMode) directEngine.seekTo(ms) else mediaBridge.seekTo(ms)
                         livePositionMs = ms
                     },
-                    onWatchMv = {
-                        val q = listOf(activeTitle, activeArtist)
-                            .filter { it.isNotBlank() && it != "等待播放曲目" }
-                            .joinToString(" ")
-                            .ifBlank { quickStartTracks.firstOrNull()?.let { "${it.title} ${it.artist}" } ?: "周杰伦 晴天" }
-                        openMvForQuery(q, matchedKey = activeTrackKey)
-                    },
                     onOpenSearch = { activeTab = TAB_SEARCH },
-                    onSwitchBackToSpotify = {
-                        directEngine.deactivate()
-                        mediaBridge.resumePlayback()
-                    },
-                    onCycleSource = { mediaBridge.cycleSource() },
                     onToggleShuffle = {
                         if (!mediaBridge.toggleShuffle()) {
                             showToast("请先播放 Spotify 曲目后再切换随机")
@@ -1428,14 +1761,13 @@ fun WindowContainerScope.HomePage() {
                     currentPlayingArtist = activeArtist,
                     onPlayTrack = { track, list -> playCatalogTrackInSpace(track, list) },
                     onAddToQueue = { track -> addTrackToSpotifyQueue(track) },
-                    onWatchTrackMv = { track -> openMvForQuery("${track.title} ${track.artist}") }
+
                 )
 
                 TAB_LIBRARY -> LibraryQueueScreen(
                     state = mediaState,
                     spotifyAccount = spotifyAccount,
                     isSpotifyInstalled = isSpotifyInstalled,
-                    isQishuiInstalled = isQishuiInstalled,
                     localMusic = localMusic,
                     onPickLocalFolder = {
                         if (!LocalFolderPickerBridge.pickFolder()) {
@@ -1447,15 +1779,6 @@ fun WindowContainerScope.HomePage() {
                     },
                     onOpenLocalFolder = { openedCollection = OpenedCollection.LocalFolder },
                     onOpenBundledDemo = { openedCollection = OpenedCollection.BundledDemo },
-                    onOpenQishui = {
-                        directEngine.deactivate()
-                        val attached = mediaBridge.openOrControl("com.luna.music")
-                        if (attached) {
-                            activeTab = TAB_NOW_PLAYING
-                        } else {
-                            showToast("已打开汽水音乐，开始播放后切回 Aura 即可空间接管")
-                        }
-                    },
                     auraFeaturedTracks = quickStartTracks,
                     onOpenDiscoveryChannel = { ch ->
                         userTouchedChannel = true
@@ -1521,7 +1844,7 @@ fun WindowContainerScope.HomePage() {
                         playCatalogTrackInSpace(track, allTracks, contextUri = ctxUri)
                     },
                     onAddToQueue = { track -> addTrackToSpotifyQueue(track) },
-                    onWatchTrackMv = { track -> openMvForQuery("${track.title} ${track.artist}") },
+
                     accentColor = accentColor,
                     currentPlayingTitle = activeTitle,
                     currentPlayingArtist = activeArtist,
@@ -1540,11 +1863,11 @@ fun WindowContainerScope.HomePage() {
                         val q = listOf(activeTitle, activeArtist)
                             .filter { it.isNotBlank() && it != "等待播放曲目" }
                             .joinToString(" ")
-                            .ifBlank { "周杰伦 晴天" }
-                        openMvForQuery(q, matchedKey = activeTrackKey)
+
+                        openMvForQuery(q, matchedKey = catalogTrackKey)
                     },
                     currentTrackLabel = activeTitle.takeIf { it.isNotBlank() && it != "等待播放曲目" },
-                    hasNewTrackToSync = !isIdleNowPlaying && lastMvMatchedTrackKey.isNotBlank() && lastMvMatchedTrackKey != activeTrackKey,
+                    hasNewTrackToSync = !isIdleNowPlaying && lastMvMatchedTrackKey.isNotBlank() && lastMvMatchedTrackKey != catalogTrackKey,
                     mvItems = mvItems,
                     isLoadingList = isLoadingMvList,
                     selectedMv = selectedMv,
@@ -1562,7 +1885,7 @@ fun WindowContainerScope.HomePage() {
                     onToggleCinemaDim = { toggleCinemaDimming() },
                     biliAccount = biliAccount,
                     onOpenBiliAccount = {
-                        if (SourcePolicy.experimentalEnabled) {
+                        if (SourcePolicy.bilibiliMvEnabled) {
                             showBiliDialog = true
                             if (!biliAccount.isConnected) {
                                 BilibiliAuthManager.startQrLogin(context) {
@@ -1580,9 +1903,11 @@ fun WindowContainerScope.HomePage() {
                         }
                     },
                     onRetryCurrentMv = {
-                        selectedMv?.let {
+                        val item = selectedMv
+                        if (item == null) openMvForQuery(mvSearchInput, matchedKey = lastMvMatchedTrackKey)
+                        else {
                             MusicCatalogRepository.clearVideoStreamCache()
-                            selectAndPlayMv(it, qn = preferredMvQn, preservePosition = true)
+                            selectAndPlayMv(item, qn = preferredMvQn, preservePosition = true)
                         }
                     },
                     accentColor = accentColor,
@@ -1601,8 +1926,8 @@ fun WindowContainerScope.HomePage() {
             }
         }
 
-        // Bilibili Account QR Login / VIP Status Modal Overlay (experimental debug only)
-        if (SourcePolicy.experimentalEnabled && showBiliDialog) {
+        // Bilibili account overlay for the cinema
+        if (SourcePolicy.bilibiliMvEnabled && activeTab == TAB_VIDEO && showBiliDialog) {
             BilibiliLoginOverlay(
                 account = biliAccount,
                 accentColor = accentColor,
@@ -1649,6 +1974,7 @@ fun WindowContainerScope.HomePage() {
                 soundstageMode = directState.soundstageMode,
                 isDirectAudioActive = isDirectMode,
                 isCinemaDimmed = isCinemaDimmed,
+                lightfieldIntensity = lightfieldIntensity,
                 ambientState = ambientState,
                 accentColor = accentColor,
                 onSelectSoundstage = { mode ->
@@ -1663,6 +1989,9 @@ fun WindowContainerScope.HomePage() {
                 onToggleCinemaDim = {
                     toggleCinemaDimming()
                 },
+                onSelectLightfieldIntensity = { level ->
+                    SpatialPlaybackStateBus.setLightfieldIntensity(level)
+                },
                 onStartFocusCompanion = {
                     enterSpaceCompanionMode(withRainAmbience = true)
                 },
@@ -1670,9 +1999,26 @@ fun WindowContainerScope.HomePage() {
             )
         }
 
+        }
+        // Keep the cover registered on both ramps. This shield is a sibling of the
+        // player and *below* the stage controls, so all four corners are inert
+        // even on shells that cannot minimize the player window.
+        if (lockWindow) {
+            Box(Modifier.fillMaxSize()
+                .disableSpatialHoverEffect(true)
+                .clearAndSetSemantics {}
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) awaitPointerEvent().changes.forEach { it.consume() }
+                    }
+                })
+        }
+        BloomPortrait(tide)
+        if ((tide.visible || tide.target) && TideWindow.touchView(tide) == null) TideReturn(tide)
+
         // Subtle floating status toast
         AnimatedVisibility(
-            visible = toastText.isNotBlank(),
+            visible = toastText.isNotBlank() && !lockWindow,
             enter = fadeIn(tween(180)),
             exit = fadeOut(tween(260)),
             modifier = Modifier
@@ -1705,6 +2051,12 @@ fun WindowContainerScope.HomePage() {
 
 @Composable
 private fun NowPlayingScreen(
+    tide:TideSession,
+    season:SeasonLaunch,
+    onSource: (String) -> Unit,
+    onLocal: () -> Unit,
+    onDemo: () -> Unit,
+    syncCover: () -> Unit,
     mediaState: NowPlayingState,
     directState: DirectPlayerState,
     spotifyAccount: SpotifyAccountState,
@@ -1723,6 +2075,7 @@ private fun NowPlayingScreen(
     displayArtwork: Bitmap?,
     motionCoverEnabled: Boolean,
     isLoadingCanvas: Boolean,
+    covers:MotionCovers?=null,
     canvasStream: ResolvedVideoStream?,
     onToggleMotionCover: () -> Unit,
     bilingualEnabled: Boolean,
@@ -1732,6 +2085,8 @@ private fun NowPlayingScreen(
     soundstageMode: SpatialSoundstageMode,
     ambientState: AmbientSoundscapeState,
     onOpenSoundSanctuary: () -> Unit,
+    isRoomLightfieldOn: Boolean,
+    onToggleRoomLightfield: () -> Unit,
     onEnterCompanionMode: () -> Unit,
     isLoadingQuickStart: Boolean,
     positionProvider: () -> Long,
@@ -1753,15 +2108,17 @@ private fun NowPlayingScreen(
     onPlayQuickTrack: (CatalogTrack, List<CatalogTrack>) -> Unit,
     onPlayLikedQuick: () -> Unit,
     onSeekToMs: (Long) -> Unit,
-    onWatchMv: () -> Unit,
+
     onOpenSearch: () -> Unit,
-    onSwitchBackToSpotify: () -> Unit,
-    onCycleSource: () -> Unit,
     onToggleShuffle: () -> Unit,
     onToggleRepeat: () -> Unit,
     onStartRadio: () -> Unit,
     onSetVolume: (Float) -> Unit,
 ) {
+    var skyOpen by remember(tide) { mutableStateOf(false) }
+    var coverOpen by remember(activeTrackKey) { mutableStateOf(false) }
+    LaunchedEffect(tide.visible) { if (tide.visible) { skyOpen = false; coverOpen=false } }
+    fun toggleSky() { season.cancel(); coverOpen=false; skyOpen=!skyOpen }
     val isDirect = directState.isActive
     val queueCount = if (isDirect) directState.queue.size else mediaState.queue.size
     val isIdleWithQuickStart = isIdleNowPlaying && quickStartTracks.isNotEmpty()
@@ -1791,6 +2148,7 @@ private fun NowPlayingScreen(
             verticalArrangement = Arrangement.SpaceBetween
         ) {
             NowPlayingLeftHeader(
+                skyAction = { SkyEntry(tide, skyOpen, accentColor, ::toggleSky) },
                 isDirect = isDirect,
                 isDirectLoading = directState.isLoading,
                 directStatusLabel = directState.statusLabel,
@@ -1804,13 +2162,20 @@ private fun NowPlayingScreen(
                 isLoadingCanvas = isLoadingCanvas,
                 hasCanvasStream = canvasStream != null,
                 accentColor = accentColor,
-                onSwitchBackToSpotify = onSwitchBackToSpotify,
-                onCycleSource = onCycleSource,
-                onToggleMotionCover = onToggleMotionCover,
+                isRoomLightfieldOn = isRoomLightfieldOn,
+                onChooseSource = ::toggleSky,
+                onToggleMotionCover = {
+                    season.cancel()
+                    skyOpen=false
+                    if(!motionCoverEnabled || covers==null) onToggleMotionCover()
+                    coverOpen=!coverOpen || !motionCoverEnabled
+                },
+                onToggleRoomLightfield = onToggleRoomLightfield,
                 onEnterCompanionMode = onEnterCompanionMode
             )
 
             SpatialAlbumStage(
+                registration = tide,
                 trackKey = activeTrackKey,
                 artwork = displayArtwork,
                 palette = mediaState.palette,
@@ -1819,6 +2184,7 @@ private fun NowPlayingScreen(
                 suppressZDepth = suppressZDepth,
                 motionEnabled = motionCoverEnabled,
                 motionStream = canvasStream,
+                onMotionError = { covers?.unavailable(it) },
                 size = 276.dp,
                 onTogglePlay = onTogglePlay
             )
@@ -1841,7 +2207,7 @@ private fun NowPlayingScreen(
                     isTrackLiked = isTrackLiked,
                     canToggleLike = canToggleLike,
                     onToggleLike = onToggleLike,
-                    activeDurationMs = activeDurationMs,
+                    activeDurationMs = if (isIdleNowPlaying) idleLead?.durationMs ?: 0L else activeDurationMs,
                     positionProvider = positionProvider,
                     isDraggingSeek = isDraggingSeek,
                     dragSeekFraction = dragSeekFraction,
@@ -1867,10 +2233,34 @@ private fun NowPlayingScreen(
             modifier = Modifier
                 .weight(0.55f)
                 .fillMaxHeight()
-                .clip(RoundedCornerShape(24.dp))
-                .background(Color.White.copy(alpha = 0.05f))
+                .clip(RoundedCornerShape(28.dp))
+                .border(1.dp,Color.White.copy(.12f),RoundedCornerShape(28.dp))
+                .background(Brush.verticalGradient(listOf(Color.White.copy(.07f),Color(0x160B1222))))
                 .padding(horizontal = 24.dp, vertical = 20.dp)
         ) {
+            val localKind = directState.currentTrack?.source.takeIf { isDirect }
+            if (coverOpen && motionCoverEnabled && covers!=null) {
+                MotionCoverPanel(covers,accentColor,
+                    syncCover.takeUnless { isDirect || mediaState.hasListenerPermission },
+                    disable={ coverOpen=false; onToggleMotionCover() },
+                    close={ coverOpen=false })
+                return@Column
+            }
+            if (skyOpen) {
+                SkyPanel(tide, accentColor, onSource, onLocal, onDemo, localKind, mediaState.packageName,
+                    syncCover.takeUnless { isDirect || mediaState.hasListenerPermission }) {
+                    skyOpen = false
+                }
+                return@Column
+            }
+            SourceSelector(tide, localKind, mediaState.packageName, accentColor,
+                { season.cancel(); onLocal() }, { season.cancel(); onDemo() }) { pkg ->
+                onSource(pkg)
+                skyOpen = true
+            }
+            Spacer(Modifier.height(12.dp))
+            SeasonCard(season, tide, mediaState.packageName, isIdleWithQuickStart)
+            Spacer(Modifier.height(10.dp))
             NowPlayingRightHeader(
                 isDirect = isDirect,
                 isIdleWithQuickStart = isIdleWithQuickStart,
@@ -1913,7 +2303,7 @@ private fun NowPlayingScreen(
                             trackArtist = activeArtist,
                             accentColor = accentColor,
                             onSeekToMs = onSeekToMs,
-                            onWatchMv = onWatchMv
+
                         )
                     }
                 } else if (isDirect) {
@@ -2018,14 +2408,14 @@ private fun QuickStartStagePanel(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = if (spotifyAccount.isConnected) "最近听过 · 点封面开唱" else "精选推荐 · 轻点即听",
+                text = if (spotifyAccount.isConnected) "最近听过" else "精选推荐",
                 color = Color.White.copy(alpha = 0.88f),
-                fontSize = 13.sp
+                fontSize = 17.sp, fontWeight = FontWeight.Medium
             )
             Text(
                 text = "搜索更多",
-                color = accentColor,
-                fontSize = 11.sp,
+                color = androidx.compose.ui.graphics.lerp(accentColor,Color.White,.62f),
+                fontSize = 15.sp,
                 modifier = Modifier
                     .clip(RoundedCornerShape(100.dp))
                     .auraHover()
@@ -2035,8 +2425,9 @@ private fun QuickStartStagePanel(
         }
 
         val quickGrid = tracks.take(8)
+        val spacious = quickGrid.size <= 3
         LazyVerticalGrid(
-            columns = GridCells.Fixed(2),
+            columns = GridCells.Fixed(if(spacious) 1 else 2),
             modifier = Modifier.weight(1f).fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -2050,16 +2441,17 @@ private fun QuickStartStagePanel(
                         .auraHover()
                         .background(Color.White.copy(alpha = 0.08f))
                         .clickable { onPlayTrack(track, tracks) }
-                        .padding(10.dp),
+                        .padding(horizontal = 12.dp, vertical = if (spacious) 10.dp else 9.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    horizontalArrangement = Arrangement.spacedBy(if(spacious)18.dp else 10.dp)
                 ) {
-                    ArtworkThumb(bitmap = bmp, size = 48.dp, corner = 10.dp)
+                    ArtworkThumb(bitmap = bmp, size = 48.dp, corner = 11.dp)
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(track.title, color = Color.White, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(track.title, color = Color.White, fontWeight = FontWeight.Medium, fontSize = if(spacious)18.sp else 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Spacer(Modifier.height(2.dp))
-                        Text(track.artist, color = Color.White.copy(alpha = 0.62f), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(track.artist, color = Color.White.copy(alpha = 0.74f), fontSize = if(spacious)15.sp else 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
+                    if(spacious && track.durationMs>0L)Text(formatDurationMs(track.durationMs),color=Ivory.copy(.70f),fontSize=15.sp,modifier=Modifier.padding(end=10.dp))
                 }
             }
         }
@@ -2078,14 +2470,14 @@ private fun SyncedLyricsView(
     trackArtist: String,
     accentColor: Color,
     onSeekToMs: (Long) -> Unit,
-    onWatchMv: () -> Unit,
+
 ) {
     if (isLoading) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 LiveAudioWaveBars(isPlaying = true, color = accentColor, barCount = 5, height = 24.dp)
                 Spacer(Modifier.height(12.dp))
-                Text("正在匹配时间轴歌词...", color = Color.White.copy(alpha = 0.72f), fontSize = 13.sp)
+                Text("正在查找同步歌词…", color = Color.White.copy(alpha = 0.72f), fontSize = 13.sp)
             }
         }
         return
@@ -2107,7 +2499,7 @@ private fun SyncedLyricsView(
                 )
                 Spacer(Modifier.height(22.dp))
                 Text(
-                    text = if (payload?.isInstrumental == true) "纯音乐 · 沉浸聆听" else "纯粹声场 · 暂无同步歌词",
+                    text = if (payload?.isInstrumental == true) "纯音乐" else "暂无同步歌词",
                     color = Color.White.copy(alpha = 0.92f),
                     fontSize = 20.sp
                 )
@@ -2123,20 +2515,6 @@ private fun SyncedLyricsView(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                }
-                Spacer(Modifier.height(22.dp))
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(100.dp))
-                        .auraHover()
-                        .background(Color.White.copy(alpha = 0.12f))
-                        .clickable(onClick = onWatchMv)
-                        .padding(horizontal = 18.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    AuraIcon(AuraIconKind.Video, tint = accentColor, size = 16.dp)
-                    Text("观看相关 MV", color = Color.White, fontSize = 13.sp)
                 }
             }
         }
@@ -2377,13 +2755,13 @@ private fun DirectQueueView(
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Box(modifier = Modifier.width(26.dp), contentAlignment = Alignment.Center) {
-                    if (isAct) LiveAudioWaveBars(isPlaying = isPlaying, color = accentColor, barCount = 3, height = 14.dp)
-                    else Text("${idx + 1}", color = Color.White.copy(alpha = 0.48f), fontSize = 11.sp)
+                    if (isAct) LiveAudioWaveBars(isPlaying = isPlaying, color = accentColor, barCount = 3, height = 18.dp)
+                    else Text("${idx + 1}", color = Color.White.copy(alpha = 0.70f), fontSize = 14.sp)
                 }
-                ArtworkThumb(bitmap = bmp, size = 44.dp, corner = 10.dp)
+                ArtworkThumb(bitmap = bmp, size = 54.dp, corner = 10.dp)
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(track.title, color = Color.White, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(track.artist, color = Color.White.copy(alpha = 0.60f), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(track.title, color = Color.White, fontSize = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(track.artist, color = Color.White.copy(alpha = 0.74f), fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
@@ -2399,7 +2777,7 @@ private fun UpNextQueueView(
 ) {
     if (queue.isEmpty()) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text("当前音源未提供待播队列，可在「搜索发现」直接点歌", color = Color.White.copy(alpha = 0.60f), fontSize = 13.sp)
+            Text("当前音源未提供待播队列，可在「搜索发现」直接点歌", color = Color.White.copy(alpha = 0.60f), fontSize = 17.sp)
         }
         return
     }
@@ -2422,23 +2800,23 @@ private fun UpNextQueueView(
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Box(modifier = Modifier.width(26.dp), contentAlignment = Alignment.Center) {
-                    if (item.isActive) LiveAudioWaveBars(isPlaying = isPlaying, color = accentColor, barCount = 3, height = 14.dp)
-                    else Text("${idx + 1}", color = Color.White.copy(alpha = 0.48f), fontSize = 11.sp)
+                    if (item.isActive) LiveAudioWaveBars(isPlaying = isPlaying, color = accentColor, barCount = 3, height = 18.dp)
+                    else Text("${idx + 1}", color = Color.White.copy(alpha = 0.70f), fontSize = 14.sp)
                 }
                 val remoteBmp = if (item.artwork == null && !item.artworkUri.isNullOrBlank()) {
                     rememberRemoteBitmap(item.artworkUri, maxDim = 200)
                 } else null
-                ArtworkThumb(bitmap = item.artwork ?: remoteBmp, size = 44.dp, corner = 10.dp)
+                ArtworkThumb(bitmap = item.artwork ?: remoteBmp, size = 54.dp, corner = 10.dp)
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = item.title,
                         color = if (item.isActive) Color.White else Color.White.copy(alpha = 0.92f),
-                        fontSize = 13.sp,
+                        fontSize = 17.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                     if (item.subtitle.isNotBlank()) {
-                        Text(item.subtitle, color = Color.White.copy(alpha = 0.60f), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(item.subtitle, color = Color.White.copy(alpha = 0.74f), fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
@@ -2470,7 +2848,7 @@ private fun SearchDiscoverScreen(
     currentPlayingArtist: String,
     onPlayTrack: (CatalogTrack, List<CatalogTrack>) -> Unit,
     onAddToQueue: (CatalogTrack) -> Unit,
-    onWatchTrackMv: (CatalogTrack) -> Unit,
+
 ) {
     val channels = remember(hasTopTracks) {
         buildList {
@@ -2499,7 +2877,7 @@ private fun SearchDiscoverScreen(
                 Text("搜索与发现", color = Color.White, fontSize = 20.sp)
                 Spacer(Modifier.height(2.dp))
                 Text(
-                    text = if (isSpotifyConnected) "Spotify 个人曲库已连接 · 点选即听" else "搜索全网曲目 · 右侧按钮进入 MV 影院",
+                    text = if (isSpotifyConnected) "Spotify 个人曲库已连接 · 点选即听" else "搜索歌曲、专辑或歌手",
                     color = if (isSpotifyConnected) Color(0xFF4ADE80).copy(alpha = 0.90f) else Color.White.copy(alpha = 0.62f),
                     fontSize = 11.sp
                 )
@@ -2673,7 +3051,7 @@ private fun SearchDiscoverScreen(
                         accentColor = accentColor,
                         onPlay = { onPlayTrack(track, list) },
                         onAddToQueue = { onAddToQueue(track) },
-                        onWatchMv = { onWatchTrackMv(track) }
+
                     )
                 }
             }
@@ -2689,7 +3067,7 @@ private fun TrackResultCard(
     accentColor: Color,
     onPlay: () -> Unit,
     onAddToQueue: () -> Unit,
-    onWatchMv: () -> Unit,
+
 ) {
     val bmp = rememberTrackArtworkBitmap(track, maxDim = 240)
     Row(
@@ -2730,9 +3108,6 @@ private fun TrackResultCard(
                 AuraIcon(AuraIconKind.Plus, tint = Color.White.copy(alpha = 0.88f), size = 15.dp)
             }
         }
-        GlassCircleButton(size = 34.dp, containerColor = Color.White.copy(alpha = 0.10f), onClick = onWatchMv) {
-            AuraIcon(AuraIconKind.Video, tint = accentColor, size = 15.dp)
-        }
     }
 }
 
@@ -2745,13 +3120,11 @@ private fun LibraryQueueScreen(
     state: NowPlayingState,
     spotifyAccount: SpotifyAccountState,
     isSpotifyInstalled: Boolean,
-    isQishuiInstalled: Boolean,
     localMusic: LocalMusicState,
     onPickLocalFolder: () -> Unit,
     onRescanLocalFolder: () -> Unit,
     onOpenLocalFolder: () -> Unit,
     onOpenBundledDemo: () -> Unit,
-    onOpenQishui: () -> Unit,
     auraFeaturedTracks: List<CatalogTrack>,
     onOpenDiscoveryChannel: (Int) -> Unit,
     onConnectSpotify: () -> Unit,
@@ -2772,7 +3145,7 @@ private fun LibraryQueueScreen(
     onPlayLikedSongs: () -> Unit,
     onPlayCollectionTrack: (CatalogTrack, List<CatalogTrack>, String?) -> Unit,
     onAddToQueue: (CatalogTrack) -> Unit,
-    onWatchTrackMv: (CatalogTrack) -> Unit,
+
     accentColor: Color,
     currentPlayingTitle: String,
     currentPlayingArtist: String,
@@ -2846,7 +3219,7 @@ private fun LibraryQueueScreen(
                 contextUri = null
             }
             OpenedCollection.BundledDemo -> {
-                headerTitle = "Aura 精选"
+                headerTitle = "星弦精选"
                 totalExpected = localMusic.bundledTracks.size
                 headerSub = "内置授权示范曲库  ·  共 $totalExpected 首 · 全程空间声场"
                 coverUrl = localMusic.bundledTracks.firstOrNull { it.artworkUrl.isNotBlank() }?.artworkUrl
@@ -2857,6 +3230,7 @@ private fun LibraryQueueScreen(
             }
         }
 
+        val localList = openedCollection == OpenedCollection.LocalFolder || openedCollection == OpenedCollection.BundledDemo
         val coverBmp = rememberRemoteBitmap(coverUrl, maxDim = 420)
         Column(
             modifier = Modifier
@@ -2909,7 +3283,9 @@ private fun LibraryQueueScreen(
                         .auraHover()
                         .background(Color(0xFF1DB954))
                         .clickable {
-                            if (contextUri != null) {
+                            if (localList) {
+                                tracks.firstOrNull()?.let { onPlayCollectionTrack(it, tracks, null) }
+                            } else if (contextUri != null) {
                                 onPlayPlaylistUri(contextUri, headerTitle)
                             } else {
                                 onPlayLikedSongs()
@@ -2921,7 +3297,7 @@ private fun LibraryQueueScreen(
                 ) {
                     AuraIcon(AuraIconKind.Play, tint = Color(0xFF07140D), size = 14.dp)
                     Text(
-                        text = if (spotifyAccount.isConnected) "立即播放" else "在 Spotify 播放",
+                        text = if (localList) "播放全部" else if (spotifyAccount.isConnected) "立即播放" else "在 Spotify 播放",
                         color = Color(0xFF07140D),
                         fontSize = 13.sp
                     )
@@ -2974,9 +3350,6 @@ private fun LibraryQueueScreen(
                                 GlassCircleButton(size = 30.dp, onClick = { onAddToQueue(t) }) {
                                     AuraIcon(AuraIconKind.Plus, tint = Color.White.copy(alpha = 0.85f), size = 13.dp)
                                 }
-                            }
-                            GlassCircleButton(size = 30.dp, onClick = { onWatchTrackMv(t) }) {
-                                AuraIcon(AuraIconKind.Video, tint = accentColor, size = 13.dp)
                             }
                         }
                     }
@@ -3150,7 +3523,7 @@ private fun LibraryQueueScreen(
             }
         }
 
-        // 1.5 Pluggable Source Cards: Local SAF Music Folder + Qishui Music (汽水音乐)
+        // Local folder picker
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -3224,61 +3597,6 @@ private fun LibraryQueueScreen(
                     }
                 }
 
-                // Qishui Music (汽水音乐 com.luna.music) Spatial Control Card —
-                // only surface when Spotify is not installed/connected so Spotify users get a clean focused Library
-                if (!isSpotifyInstalled && !spotifyAccount.isConnected) {
-                    Row(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(24.dp))
-                            .then(if (isQishuiInstalled) Modifier.auraHover().clickable(onClick = onOpenQishui) else Modifier)
-                            .background(Color.White.copy(alpha = if (isQishuiInstalled) 0.08f else 0.04f))
-                            .padding(horizontal = 20.dp, vertical = 16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(14.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(44.dp)
-                                .clip(CircleShape)
-                                .background(Color(0xFF06B6D4).copy(alpha = if (isQishuiInstalled) 0.24f else 0.10f)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            AuraIcon(
-                                AuraIconKind.MusicNote,
-                                tint = if (isQishuiInstalled) Color(0xFF67E8F9) else Color.White.copy(alpha = 0.36f),
-                                size = 20.dp
-                            )
-                        }
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            Text(
-                                text = "汽水音乐",
-                                color = Color.White.copy(alpha = if (isQishuiInstalled) 1f else 0.48f),
-                                fontSize = 17.sp,
-                                maxLines = 1
-                            )
-                            Text(
-                                text = if (isQishuiInstalled) "空间前台接管封面、歌词与播控" else "在设备安装汽水音乐后可空间接管",
-                                color = Color.White.copy(alpha = if (isQishuiInstalled) 0.60f else 0.36f),
-                                fontSize = 11.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(100.dp))
-                                .background(Color.White.copy(alpha = if (isQishuiInstalled) 0.16f else 0.06f))
-                                .padding(horizontal = 14.dp, vertical = 8.dp)
-                        ) {
-                            Text(
-                                text = if (isQishuiInstalled) "打开并接管" else "未安装",
-                                color = Color.White.copy(alpha = if (isQishuiInstalled) 1f else 0.42f),
-                                fontSize = 11.sp
-                            )
-                        }
-                    }
-                }
             }
         }
 
@@ -3310,7 +3628,7 @@ private fun LibraryQueueScreen(
                         AuraIcon(AuraIconKind.Soundstage, tint = Color.White, size = 20.dp)
                     }
                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Text("Aura 精选", color = Color.White, fontSize = 17.sp)
+                        Text("星弦精选", color = Color.White, fontSize = 17.sp)
                         Text(
                             text = "${localMusic.bundledTracks.size} 首内置授权曲目 · 全程体验空间声场",
                             color = Color.White.copy(alpha = 0.68f),
@@ -3625,7 +3943,7 @@ private fun LibraryQueueScreen(
         // 5. Current Live Spotify Queue (only shown when Spotify session has tracks)
         if (state.queue.isNotEmpty() || spotifyAccount.isConnected) {
             item {
-                Text("当前 Spotify 播放队列 (${state.queue.size})", color = Color.White, fontSize = 20.sp)
+                Text("当前播放队列 (${state.queue.size})", color = Color.White, fontSize = 20.sp)
             }
         }
 
@@ -3712,7 +4030,7 @@ private fun SpotifyAccountBanner(
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text("连接你的 Spotify 个人账号", color = Color.White, fontSize = 17.sp)
                 Text(
-                    text = "同步个人歌单、红心喜欢与最近播放（游客模式免登即可畅享下方官方歌单、动态封面与巨幕 MV）",
+                    text = "同步个人歌单、红心喜欢与最近播放",
                     color = Color.White.copy(alpha = 0.74f),
                     fontSize = 13.sp,
                     maxLines = 2
@@ -3941,7 +4259,7 @@ private fun VideoCinemaScreen(
                         value = query,
                         onValueChange = onQueryChange,
                         onSearch = { onSubmitSearch(query) },
-                        placeholder = { Text("搜任意歌曲 MV / 演唱会 Live，如：周杰伦 晴天 / Yoasobi Live") },
+                        placeholder = { Text("搜索哔哩哔哩 MV 或现场视频") },
                         colors = SearchFieldDefaults.searchFieldColors(
                             textColor = Color.White,
                             backgroundColor = Color.White.copy(alpha = 0.11f),
@@ -3973,8 +4291,8 @@ private fun VideoCinemaScreen(
                     }
                 }
 
-                // Bilibili Account Pill (experimental debug only — hidden in compliant release builds)
-                if (SourcePolicy.experimentalEnabled) {
+                // Optional Bilibili sign-in for the cinema
+                if (SourcePolicy.bilibiliMvEnabled) {
                     val biliAvatar = rememberRemoteBitmap(biliAccount.avatarUrl, maxDim = 96)
                     Row(
                         modifier = Modifier
@@ -4003,8 +4321,8 @@ private fun VideoCinemaScreen(
                         }
                         Text(
                             text = if (biliAccount.isConnected) {
-                                if (biliAccount.isVip) "${biliAccount.uname} · 4K" else "${biliAccount.uname} · 1080P"
-                            } else "B站解锁 1080P+/4K",
+                                biliAccount.uname.ifBlank { "哔哩哔哩" }
+                            } else "登录哔哩哔哩",
                             color = Color.White,
                             fontSize = 11.sp,
                             maxLines = 1,
@@ -4099,7 +4417,7 @@ private fun VideoCinemaScreen(
                         }
                     } else if (mvItems.isEmpty()) {
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            Text("上方搜歌名即可找高清 MV", color = Color.White.copy(alpha = 0.56f), fontSize = 13.sp)
+                            Text("搜歌名或点「匹配当前」，再选择视频播放", color = Color.White.copy(alpha = 0.56f), fontSize = 13.sp)
                         }
                     } else {
                         LazyColumn(
@@ -4160,7 +4478,7 @@ private fun VideoCinemaScreen(
                                         )
                                         Spacer(Modifier.height(4.dp))
                                         Text(
-                                            text = listOf(item.author, item.viewCountText)
+                                            text = listOf(if (item.provider == "bilibili") "哔哩哔哩" else "Apple 预览", item.author, item.viewCountText)
                                                 .filter { it.isNotBlank() }
                                                 .joinToString(" · "),
                                             color = Color.White.copy(alpha = 0.58f),
@@ -4219,7 +4537,7 @@ internal fun SegmentedGlassChip(
         horizontalArrangement = Arrangement.spacedBy(7.dp)
     ) {
         AuraIcon(icon, tint = if (selected) Color.White else Color.White.copy(alpha = 0.58f), size = 14.dp)
-        Text(text = label, color = if (selected) Color.White else Color.White.copy(alpha = 0.64f), fontSize = 13.sp)
+        Text(text = label, color = if (selected) Color.White else Color.White.copy(alpha = 0.78f), fontSize = 15.sp)
     }
 }
 
@@ -4266,7 +4584,7 @@ private fun PermissionEmptyCard(onGrant: () -> Unit) {
             Text("开启媒体会话同步", color = Color.White, fontSize = 20.sp)
             Spacer(Modifier.height(10.dp))
             Text(
-                text = "授权通知访问后，Aura Music 将直连后台 Spotify，支持空间动效封面、双语同步歌词、播控和队列切歌。",
+                text = androidx.compose.ui.res.stringResource(com.taka.auravinyl.R.string.media_sync_hint, androidx.compose.ui.res.stringResource(com.taka.auravinyl.R.string.app_name)),
                 color = Color.White.copy(alpha = 0.74f),
                 fontSize = 13.sp,
                 lineHeight = 20.sp
@@ -4311,6 +4629,7 @@ private fun MiniCoverStage(
     onNext: () -> Unit,
     isFloatingLyricsOpen: Boolean,
     onToggleFloatingLyrics: () -> Unit,
+    onEnterImmersiveLightfield: () -> Unit = {},
     ambientScene: AmbientScene = AmbientScene.OFF,
     onExpand: () -> Unit,
 ) {
@@ -4460,6 +4779,17 @@ private fun MiniCoverStage(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(title, color = Color.White, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(artist, color = Color.White.copy(alpha = 0.72f), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    GlassCircleButton(
+                        size = 38.dp,
+                        containerColor = palette.primary.copy(alpha = 0.34f),
+                        borderColor = palette.accent.copy(alpha = 0.80f),
+                        onClick = {
+                            interactionTick++
+                            onEnterImmersiveLightfield()
+                        }
+                    ) {
+                        AuraIcon(AuraIconKind.MoonDim, tint = Color.White, size = 16.dp)
                     }
                     GlassCircleButton(
                         size = 38.dp,
@@ -4643,13 +4973,13 @@ private fun BilibiliLoginOverlay(
                         .padding(horizontal = 14.dp, vertical = 5.dp)
                 ) {
                     Text(
-                        text = account.vipLabel.ifBlank { if (account.isVip) "大会员 · 已解锁 1080P60 / 4K 超清" else "已登录 · 已解锁 1080P 高清" },
+                        text = account.vipLabel.ifBlank { if (account.isVip) "大会员" else "已登录" },
                         color = Color(0xFFFFB4C8),
                         fontSize = 11.sp
                     )
                 }
                 Text(
-                    text = "MV 影院已自动启用 DASH 超清合流，播 MV 时点击右上角画质标签可自由切换清晰度。",
+                    text = "支持多种画质的视频，可在播放时点击画质标签切换。",
                     color = Color.White.copy(alpha = 0.68f),
                     fontSize = 13.sp,
                     lineHeight = 19.sp
@@ -4681,7 +5011,7 @@ private fun BilibiliLoginOverlay(
                 }
             } else {
                 Text(
-                    text = "登录普通账号立即解锁 1080P 高清，大会员解锁 1080P+ / 60帧 / 4K 超清 MV",
+                    text = "登录为可选操作。可用画质以视频与账号权限为准。",
                     color = Color.White.copy(alpha = 0.72f),
                     fontSize = 13.sp,
                     lineHeight = 19.sp
@@ -4791,7 +5121,7 @@ private fun SpotifyByokOverlay(
             }
 
             Text(
-                text = "Aura Music 免登录即可直接畅听空间曲库、双语歌词、悬浮歌词窗与超清 MV。如需连接个人 Spotify 曲库，可在此填写你自己的 Spotify Developer App Client ID（无需 Client Secret，采用安全 PKCE 授权）。",
+                text = "免登录即可使用本地音乐、体验曲目与星云。如需连接个人 Spotify 曲库，可在此填写你自己的 Spotify Developer App Client ID（无需 Client Secret，采用安全 PKCE 授权）。",
                 color = Color.White.copy(alpha = 0.74f),
                 fontSize = 13.sp,
                 lineHeight = 19.sp

@@ -43,12 +43,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -66,6 +68,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -119,9 +122,9 @@ fun LiquidMeshAuroraBackdrop(
 
     val baseTintAlpha by animateFloatAsState(
         targetValue = when {
-            theaterDark -> 0.82f
-            dimForVideo -> 0.64f
-            else -> 0.36f
+            theaterDark -> 0.95f
+            dimForVideo -> 0.86f
+            else -> 0.87f
         },
         animationSpec = tween(550),
         label = "baseTintAlpha"
@@ -145,8 +148,8 @@ fun LiquidMeshAuroraBackdrop(
             brush = Brush.linearGradient(
                 colors = listOf(
                     cDeep.copy(alpha = baseTintAlpha),
-                    Color(0xFF070A14).copy(alpha = (baseTintAlpha * 0.78f).coerceAtMost(0.84f)),
-                    cDeep.copy(alpha = (baseTintAlpha * 0.90f).coerceAtMost(0.86f))
+                    Color(0xFF070A14).copy(alpha = (baseTintAlpha * 1.06f).coerceAtMost(0.84f)),
+                    cDeep.copy(alpha = (baseTintAlpha * 1.04f).coerceAtMost(0.86f))
                 ),
                 start = Offset(0f, 0f),
                 end = Offset(w, h)
@@ -163,8 +166,8 @@ fun LiquidMeshAuroraBackdrop(
         drawCircle(
             brush = Brush.radialGradient(
                 colors = listOf(
-                    cPrimary.copy(alpha = 0.28f * washScale),
-                    cPrimary.copy(alpha = 0.10f * washScale),
+                    cPrimary.copy(alpha = 0.62f * washScale),
+                    cPrimary.copy(alpha = 0.21f * washScale),
                     Color.Transparent
                 ),
                 center = Offset(w * 0.24f, h * 0.40f),
@@ -177,8 +180,8 @@ fun LiquidMeshAuroraBackdrop(
         drawCircle(
             brush = Brush.radialGradient(
                 colors = listOf(
-                    cSecondary.copy(alpha = 0.22f * washScale),
-                    cSecondary.copy(alpha = 0.08f * washScale),
+                    cSecondary.copy(alpha = 0.37f * washScale),
+                    cSecondary.copy(alpha = 0.15f * washScale),
                     Color.Transparent
                 ),
                 center = Offset(w * 0.76f, h * 0.66f),
@@ -191,7 +194,7 @@ fun LiquidMeshAuroraBackdrop(
         drawCircle(
             brush = Brush.radialGradient(
                 colors = listOf(
-                    cTertiary.copy(alpha = 0.16f * washScale),
+                    cTertiary.copy(alpha = 0.22f * washScale),
                     Color.Transparent
                 ),
                 center = Offset(w * 0.70f, h * 0.22f),
@@ -218,7 +221,8 @@ fun LiquidMeshAuroraBackdrop(
  * Single-focal-motion discipline: steady Z-depth + subtle live-PCM beat scale & ambient halo glow.
  */
 @Composable
-fun SpatialAlbumStage(
+internal fun SpatialAlbumStage(
+    registration: TideSession? = null,
     trackKey: String,
     artwork: Bitmap?,
     palette: AmbientPalette,
@@ -227,17 +231,30 @@ fun SpatialAlbumStage(
     suppressZDepth: Boolean = false,
     motionEnabled: Boolean = false,
     motionStream: ResolvedVideoStream? = null,
+    onMotionError: (ResolvedVideoStream) -> Unit = {},
     size: Dp = 304.dp,
     onTogglePlay: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    DisposableEffect(registration,trackKey,artwork,isPlaying,motionEnabled,motionStream){
+        registration?.artKey=trackKey
+        registration?.art=artwork
+        registration?.wantMotion=motionEnabled && isPlaying && motionStream!=null
+        onDispose {
+            if(registration!=null && registration.artKey==trackKey){
+                registration.art=null
+                registration.artKey=""
+                registration.wantMotion=false
+            }
+        }
+    }
     val baseScale by animateFloatAsState(
         targetValue = if (isPlaying) 1.0f else 0.90f,
         animationSpec = spring(dampingRatio = 0.72f, stiffness = 220f),
         label = "coverScale"
     )
-    val floatDepth by animateDpAsState(
-        targetValue = when {
+    val animatedDepth by animateDpAsState(
+        targetValue = registration?.albumPlane?.depth ?: when {
             suppressZDepth -> 0.dp
             isPlaying -> 36.dp
             else -> 10.dp
@@ -245,6 +262,9 @@ fun SpatialAlbumStage(
         animationSpec = spring(dampingRatio = 0.74f, stiffness = 220f),
         label = "coverZ"
     )
+    // Retargeting a spring alone preserves its velocity. During the handoff
+    // the video, matte and registration view must all stay on the tapped plane.
+    val floatDepth = registration?.albumPlane?.depth ?: animatedDepth
 
     // Audio energy state read ONLY inside Canvas{} and graphicsLayer{} -> 0 recompositions!
     val audioEnergyState = SpatialPlaybackStateBus.audioEnergy.collectAsState()
@@ -292,16 +312,30 @@ fun SpatialAlbumStage(
             )
         }
 
+        // Keep registration independent of the cover opacity. The invisible
+        // texture layer can be culled before cross-container registration.
+        if(registration!=null){
+            SideEffect { registration.albumDepth=floatDepth }
+            AlbumRegistration(registration,Modifier.size(size).offset(z=floatDepth))
+        }
         Box(
             modifier = Modifier
                 .size(size)
                 .offset(z = floatDepth)
                 .graphicsLayer {
+                    val ride=registration
+                    if(ride?.bloom!=null)alpha=1f-easeBloom((ride.foyer-.055f)*6.9f)
                     val audioEnergy = audioEnergyState.value
                     val beatScale = if (isPlaying && audioEnergy.isLivePcm) {
                         (audioEnergy.beatPulse * 0.014f).coerceIn(0f, 0.015f)
                     } else 0f
-                    val s = baseScale + beatScale
+                    // Capture the actual scale rendered at tap time, including
+                    // paused and pulsing art. Freeze only through the handoff.
+                    val live = baseScale + beatScale
+                    ride?.albumScale = live
+                    val held = ride?.albumPlane?.scale
+                    val s = if (ride == null || held == null) live else if (ride.target) held
+                        else live + (held - live) * easeBloom(ride.foyer * 5f)
                     scaleX = s
                     scaleY = s
                 }
@@ -356,9 +390,12 @@ fun SpatialAlbumStage(
             }
 
             // Optional Spotify-Canvas / Apple Animated Art 1:1 muted looping motion cover
-            if (motionEnabled && motionStream != null) {
+            if (motionEnabled && motionStream != null) androidx.compose.runtime.key(trackKey,motionStream) {
                 CanvasMotionCoverOverlay(
+                    register = registration,
+                    coverKey = trackKey,
                     stream = motionStream,
+                    onMotionError = onMotionError,
                     isPlaying = isPlaying,
                     isInteractive = isInteractive,
                     cornerRadiusDp = 24.dp,
@@ -366,8 +403,12 @@ fun SpatialAlbumStage(
                 )
             }
 
-            // Subtle top specular highlight only (zero sweep glint, zero floating sparkles, zero border)
-            Canvas(modifier = Modifier.fillMaxSize()) {
+            // This is the actual, clipped artwork plane shared by the video,
+            // held frame and poster. Unlike the registration sibling it has
+            // already inherited the cover's graphics-layer pulse.
+            Canvas(modifier = Modifier.fillMaxSize().onGloballyPositioned {
+                registration?.albumSurface=it
+            }) {
                 drawRect(
                     brush = Brush.verticalGradient(
                         colors = listOf(Color.White.copy(alpha = 0.08f), Color.Transparent, Color.Transparent)
@@ -383,7 +424,10 @@ fun SpatialAlbumStage(
  */
 @Composable
 internal fun CanvasMotionCoverOverlay(
+    register:TideSession?=null,
+    coverKey:String="",
     stream: ResolvedVideoStream,
+    onMotionError: (ResolvedVideoStream) -> Unit = {},
     isPlaying: Boolean,
     isInteractive: Boolean = true,
     cornerRadiusDp: Dp = 30.dp,
@@ -397,13 +441,37 @@ internal fun CanvasMotionCoverOverlay(
     var vw by remember { mutableIntStateOf(16) }
     var vh by remember { mutableIntStateOf(9) }
 
+    var attached by remember { mutableStateOf<SurfaceTexture?>(null) }
+    var seeking by remember { mutableStateOf(false) }
     val shouldPlayVideo = isPlaying && isInteractive
+    val playNow by rememberUpdatedState(shouldPlayVideo)
+    val reportError by rememberUpdatedState(onMotionError)
     val videoAlpha by animateFloatAsState(
-        targetValue = if (firstFrameRendered && isPlaying) 1f else 0f,
+        targetValue = if (firstFrameRendered && isPlaying) 1f else if (shouldPlayVideo) .001f else 0f,
         animationSpec = tween(550),
         label = "canvasFade"
     )
-
+    val held=register?.openingCover?.takeIf {
+        it.key==coverKey && it.serial==register.trackSerial && register.target
+    }
+    DisposableEffect(register,tvRef,coverKey,firstFrameRendered) {
+        val actual=tvRef
+        if(register!=null && actual!=null && firstFrameRendered && coverKey.isNotBlank()){
+            register.previewKey=coverKey
+            register.preview=actual
+            register.previewOpacity={
+                if(firstFrameRendered && isPrepared && !seeking && attached!=null &&
+                    actual.surfaceTexture===attached && surfRef?.isValid==true)videoAlpha else 0f
+            }
+        }
+        onDispose {
+            if(register!=null && register.preview===actual && register.previewKey==coverKey){
+                register.preview=null
+                register.previewOpacity=null
+                register.previewKey=""
+            }
+        }
+    }
     fun applyCenterCrop(tv: TextureView?, videoW: Int, videoH: Int) {
         if (tv == null || tv.width <= 0 || tv.height <= 0 || videoW <= 0 || videoH <= 0) return
         val viewRatio = tv.width.toFloat() / tv.height.toFloat()
@@ -430,55 +498,77 @@ internal fun CanvasMotionCoverOverlay(
         mpRef = null
         isPrepared = false
         firstFrameRendered = false
+        seeking=false
         val surf = surfRef ?: return@LaunchedEffect
         val tv = tvRef ?: return@LaunchedEffect
 
-        val mp = MediaPlayer()
+        val mp = runCatching { MediaPlayer() }.getOrElse {
+            reportError(stream)
+            return@LaunchedEffect
+        }
         mpRef = mp
+        fun owns()=mpRef===mp && surfRef===surf && tvRef===tv && surf.isValid &&
+            attached!=null && tv.surfaceTexture===attached
+        fun canStart()=owns() && playNow && register?.target!=true && register?.visible!=true
         runCatching {
             mp.setSurface(surf)
             mp.setVolume(0f, 0f)
             mp.isLooping = true
             mp.setDataSource(tv.context, Uri.parse(stream.url), stream.headers)
             mp.setOnVideoSizeChangedListener { _, w, h ->
-                if (w > 0 && h > 0) {
+                if (owns() && w > 0 && h > 0) {
                     vw = w
                     vh = h
-                    tv.post { applyCenterCrop(tv, w, h) }
+                    applyCenterCrop(tv, w, h)
+                    tv.post { if(owns() && vw==w && vh==h)applyCenterCrop(tv, w, h) }
                 }
             }
-            mp.setOnInfoListener { _, what, _ ->
-                if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
-                    firstFrameRendered = true
-                }
-                false
-            }
+            // Prepared/seek-complete can both precede the first decoded texture.
             mp.setOnSeekCompleteListener {
-                if (isPrepared && shouldPlayVideo) firstFrameRendered = true
+                if(owns() && seeking) {
+                    seeking=false
+                    if(canStart())runCatching { mp.start() }
+                }
             }
             mp.setOnPreparedListener { ready ->
+                if(!owns() || mpRef !== ready)return@setOnPreparedListener
+                if(ready.videoWidth>0 && ready.videoHeight>0){
+                    vw=ready.videoWidth;vh=ready.videoHeight
+                    applyCenterCrop(tv,vw,vh)
+                }
                 isPrepared = true
                 // Skip dark intro frames right into visual action (12s into MV if longer than 30s)
                 if (ready.duration > 30_000) {
-                    runCatching { ready.seekTo(12_000) }
-                } else if (shouldPlayVideo) {
-                    firstFrameRendered = true
+                    seeking=true
+                    runCatching { ready.seekTo(12_000) }.onFailure {seeking=false}
                 }
-                if (shouldPlayVideo) ready.start()
+                if(!seeking && canStart())runCatching { ready.start() }
             }
             mp.setOnErrorListener { _, _, _ ->
+                if(!owns())return@setOnErrorListener true
+                seeking=false
                 isPrepared = false
                 firstFrameRendered = false
+                reportError(stream)
                 true
             }
             mp.prepareAsync()
+        }.onFailure {
+            if (owns()) reportError(stream)
         }
     }
 
-    LaunchedEffect(shouldPlayVideo, isPrepared) {
+    LaunchedEffect(stream, mpRef, shouldPlayVideo, firstFrameRendered) {
+        val player=mpRef ?: return@LaunchedEffect
+        if (!shouldPlayVideo || firstFrameRendered) return@LaunchedEffect
+        kotlinx.coroutines.delay(12_000L)
+        if (mpRef===player && !firstFrameRendered && playNow) reportError(stream)
+    }
+
+    LaunchedEffect(shouldPlayVideo, isPrepared, seeking, mpRef) {
         val mp = mpRef ?: return@LaunchedEffect
         if (!isPrepared) return@LaunchedEffect
-        if (shouldPlayVideo) {
+        if (shouldPlayVideo && !seeking && register?.target!=true && register?.visible!=true) {
             runCatching { if (!mp.isPlaying) mp.start() }
         } else {
             runCatching { if (mp.isPlaying) mp.pause() }
@@ -495,7 +585,7 @@ internal fun CanvasMotionCoverOverlay(
         }
     }
 
-    Box(modifier = modifier.graphicsLayer { alpha = videoAlpha }) {
+    Box(modifier = modifier.graphicsLayer { alpha = if(held!=null)0f else videoAlpha }) {
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
@@ -511,6 +601,9 @@ internal fun CanvasMotionCoverOverlay(
                     tvRef = this
                     surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                         override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+                            if(tvRef!==this@apply)return
+                            attached=st
+                            firstFrameRendered=false
                             surfRef = Surface(st)
                             applyCenterCrop(this@apply, vw, vh)
                         }
@@ -518,16 +611,29 @@ internal fun CanvasMotionCoverOverlay(
                             applyCenterCrop(this@apply, vw, vh)
                         }
                         override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                            if(attached!==st)return true
+                            attached=null
+                            firstFrameRendered = false
+                            isPrepared=false;seeking=false
                             runCatching { mpRef?.setSurface(null) }
                             runCatching { surfRef?.release() }
                             surfRef = null
                             return true
                         }
-                        override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+                        override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
+                            if(!firstFrameRendered && isPrepared && !seeking && attached===st && surfRef!=null &&
+                                tvRef?.surfaceTexture===st)firstFrameRendered=true
+                        }
                     }
                 }
             }
         )
+    }
+    // Freeze exactly the current, cropped frame during room handover. A
+    // late MediaPlayer callback cannot replace the source of the dissolve.
+    held?.texture?.let { image ->
+        Image(bitmap=remember(image){image.asImageBitmap()},contentDescription=null,
+            contentScale=ContentScale.FillBounds,modifier=modifier.graphicsLayer { alpha=held.opacity })
     }
 }
 

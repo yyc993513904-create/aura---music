@@ -135,6 +135,7 @@ fun WindowContainerScope.FloatingLyricsWindow() {
                 maxHeight = 260.dp,
             )
             .clip(RoundedCornerShape(32.dp))
+            .background(Color(0xB00C1324))
             .background(
                 Brush.horizontalGradient(
                     listOf(
@@ -230,7 +231,7 @@ fun WindowContainerScope.FloatingLyricsWindow() {
                         text = listOf(snapshot.title, snapshot.artist)
                             .filter { it.isNotBlank() && it != "等待播放曲目" }
                             .joinToString("  ·  ")
-                            .ifBlank { "Aura 悬浮空间歌词" },
+                            .ifBlank { "星弦 · 空间歌词" },
                         color = Color.White.copy(alpha = 0.60f),
                         fontSize = 13.sp,
                         maxLines = 1,

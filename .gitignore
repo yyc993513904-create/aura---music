@@ -42,3 +42,12 @@ google-services.json
 
 # Android Profiling
 *.hprof
+
+# Local native outputs and secrets
+/app/src/main/jniLibs/
+*.so
+*.p12
+*.pem
+*.key
+.env
+.env.*

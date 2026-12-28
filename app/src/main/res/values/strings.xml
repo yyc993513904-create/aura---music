@@ -1,3 +1,7 @@
 <resources>
-    <string name="app_name">Aura Music</string>
+    <string name="app_name">星弦 · Aura</string>
+    <string name="media_sync_name">星弦 · Aura 媒体同步</string>
+    <string name="media_ready_hint">请在系统的通知访问设置中允许「%1$s」同步媒体信息</string>
+    <string name="media_sync_hint">允许通知访问后，「%1$s」可从 Spotify、网易云音乐或汽水音乐同步曲目信息与封面，并控制播放。</string>
+    <string name="sharing_track">%1$s · %2$s</string>
 </resources>

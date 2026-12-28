@@ -23,11 +23,11 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.taka.auravinyl"
+        applicationId = "com.taka.aurora.drift"
         minSdk = 35
         targetSdk = 35
-        versionCode = 13
-        versionName = "1.2.1"
+        versionCode = 14
+        versionName = "2.0.13"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters.add("arm64-v8a") }
@@ -51,15 +51,12 @@ android {
         }
     }
 
-    val debugSpotifyClientId = localProp("aura.spotifyClientId", "AURA_SPOTIFY_CLIENT_ID")
-        .replace("\\", "\\\\")
-        .replace("\"", "\\\"")
-
-    val debugExperimentalSources = localProp("aura.experimentalSources", "AURA_EXPERIMENTAL_SOURCES")
-        .equals("true", ignoreCase = true)
-
+    val debugSpotifyClientId = ""
+    val debugExperimentalSources = false
     buildTypes {
         debug {
+            isDebuggable = false
+
             buildConfigField("String", "DEFAULT_SPOTIFY_CLIENT_ID", "\"$debugSpotifyClientId\"")
             buildConfigField("boolean", "ENABLE_EXPERIMENTAL_SOURCES", debugExperimentalSources.toString())
         }
@@ -76,6 +73,9 @@ android {
             )
         }
     }
+    // Keep the release player and assets. Ship no debug commands or test fixtures.
+    sourceSets["debug"].java.setSrcDirs(listOf("src/release/java"))
+    sourceSets["main"].assets.setSrcDirs(listOf("src/main/assets","src/sky/assets"))
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_11
         targetCompatibility = JavaVersion.VERSION_11
@@ -83,6 +83,7 @@ android {
     kotlinOptions {
         jvmTarget = "11"
     }
+    packaging { jniLibs.useLegacyPackaging = true }
     buildFeatures {
         compose = true
         buildConfig = true
@@ -117,3 +118,14 @@ configurations.all {
         exclude("androidx.compose.foundation", "foundation")
     }
 }
+
+// Never ship a player that will fail on entry to the nebula.
+val checkTideKernel by tasks.registering {
+    val kernel = layout.projectDirectory.file("src/main/jniLibs/arm64-v8a/libtide90.so")
+    doLast {
+        check(kernel.asFile.isFile && kernel.asFile.length() > 0) {
+            "Missing libtide90.so. Set ANDROID_NDK_HOME and run bun tools/build-native.ts first."
+        }
+    }
+}
+tasks.named("preBuild") { dependsOn(checkTideKernel) }

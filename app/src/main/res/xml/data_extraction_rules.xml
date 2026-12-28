@@ -1,19 +1,16 @@
-<?xml version="1.0" encoding="utf-8"?><!--
-   Sample data extraction rules file; uncomment and customize as necessary.
-   See https://developer.android.com/about/versions/12/backup-restore#xml-changes
-   for details.
--->
+<?xml version="1.0" encoding="utf-8"?>
 <data-extraction-rules>
+    <!-- Session secrets, local library references and recent searches stay on this device. -->
     <cloud-backup>
-        <!--
-        <include .../>
-        <exclude .../>
-        -->
+        <exclude domain="sharedpref" path="aura_spotify_auth.xml" />
+        <exclude domain="sharedpref" path="aura_bili_auth.xml" />
+        <exclude domain="sharedpref" path="aura_local_music.xml" />
+        <exclude domain="sharedpref" path="aura_music_prefs.xml" />
     </cloud-backup>
-    <!--
     <device-transfer>
-        <include .../>
-        <exclude .../>
+        <exclude domain="sharedpref" path="aura_spotify_auth.xml" />
+        <exclude domain="sharedpref" path="aura_bili_auth.xml" />
+        <exclude domain="sharedpref" path="aura_local_music.xml" />
+        <exclude domain="sharedpref" path="aura_music_prefs.xml" />
     </device-transfer>
-    -->
 </data-extraction-rules>

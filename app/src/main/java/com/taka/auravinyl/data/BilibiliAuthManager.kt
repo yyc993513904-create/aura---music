@@ -130,7 +130,7 @@ object BilibiliAuthManager {
             }
 
             val bmp = renderQrBitmap(qrUrl, 440)
-            Log.i(TAG, "BILI_QR_READY url=$qrUrl")
+            Log.i(TAG, "BILI_QR_READY")
             _state.value = _state.value.copy(
                 qrStatus = "waiting_scan",
                 qrMessage = "请用手机哔哩哔哩 App 扫码登录（解锁 1080P+ / 4K 超清 MV）",
@@ -193,7 +193,7 @@ object BilibiliAuthManager {
                             qrStatus = "success",
                             qrMessage = "已成功关联 B 站账号，正在为你解锁最高画质！"
                         )
-                        Log.i(TAG, "Bilibili QR login SUCCESS uid=$uid uname=${_state.value.uname} vip=${_state.value.isVip}")
+                        Log.i(TAG, "Bilibili QR login SUCCESS")
                         onLoggedIn()
                         return@launch
                     }
@@ -289,7 +289,7 @@ object BilibiliAuthManager {
                 isVip = vipStatus,
                 vipLabel = vipLabel
             )
-            Log.i(TAG, "Bilibili profile synced: uname=$uname vip=$vipStatus label=$vipLabel")
+            Log.i(TAG, "Bilibili profile synced")
         }
     }
 
