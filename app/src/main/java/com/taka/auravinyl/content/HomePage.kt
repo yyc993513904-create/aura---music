@@ -1075,30 +1075,48 @@ fun WindowContainerScope.HomePage() {
                 tide.trackLabel = track?.let { listOf(it.title,it.artist).filter(String::isNotBlank).joinToString("  ·  ") }.orEmpty()
                 if(track?.key != lyricsPayload?.trackKey) { tide.dustCue=null; tide.lyricLine = "" }
             }
-            .distinctUntilChangedBy { it?.key }
+            // Streaming clients often deliver the media ID before the credits.
+            // Recheck at metadata boundaries, never on a position notification.
+            .distinctUntilChangedBy { it?.let { t ->
+                listOf(t.key,t.artist.trim(),t.album.trim(),t.durationMs.toString())
+            } }
             .collectLatest { track ->
-                tide.dustCue=null
-                tide.lyricLine = ""
-                lyricsPayload = null
+                val preserve = track != null && track.key == lyricsPayload?.trackKey &&
+                    lyricsPayload?.isSynced == true
+                if(!preserve) {
+                    tide.dustCue=null
+                    tide.lyricLine = ""
+                    lyricsPayload = null
+                }
                 isLoadingLyrics = false
                 if(track==null) return@collectLatest
                 if(track.bundled){
                     lyricsPayload = LyricsPayload(track.key, emptyList(), false, true, "Bundled")
                     return@collectLatest
                 }
-                isLoadingLyrics = true
+                isLoadingLyrics = !preserve
                 try {
                     // Let a burst of partial notifications settle before issuing
                     // a lookup. A parked player may have no composition frames.
                     if (!track.source.startsWith("D:")) delay(200L)
                     val latest=stageTrack(directEngine.state.value, mediaBridge.state.value)
                         ?.takeIf { it.key == track.key } ?: return@collectLatest
+                    fun accept(sheet:LyricsPayload,final:Boolean){
+                        val current=stageTrack(directEngine.state.value,mediaBridge.state.value)
+                        if(current!=latest || sheet.trackKey!=latest.key)return
+                        val old=lyricsPayload?.takeIf { it.trackKey==latest.key }
+                        if(old?.isSynced==true){
+                            if(!final || !sheet.isSynced)return
+                            if(old.lines.any{it.words.isNotEmpty()} && sheet.lines.none{it.words.isNotEmpty()})return
+                        }
+                        lyricsPayload=sheet
+                        isLoadingLyrics=false
+                    }
                     val base=MusicCatalogRepository.fetchLyrics(
-                        latest.key,latest.title,latest.artist,latest.album,latest.durationMs
-                    )
+                        latest.key,latest.title,latest.artist,latest.album,latest.durationMs,latest.source,latest.id
+                    ){ early->accept(early,false) }
                     currentCoroutineContext().ensureActive()
-                    if (stageTrack(directEngine.state.value,mediaBridge.state.value)?.key == base.trackKey)
-                        lyricsPayload=base
+                    accept(base,true)
                 } catch(e: Exception){
                     currentCoroutineContext().ensureActive()
                     // Missing lyrics must not prevent playback or subsequent lookups.
@@ -1135,6 +1153,7 @@ fun WindowContainerScope.HomePage() {
                 continue
             }
             val position = if (direct.isActive) directEngine.lyricPositionMs() else media.currentPositionMs()
+            tide.lyricRate = if (direct.isActive) 1f else media.playbackSpeed
             tide.dustTime = position
             tide.lyricAtNs = android.os.SystemClock.elapsedRealtimeNanos()
             tide.lyricRunning = if (direct.isActive) direct.isPlaying else media.isPlaying
@@ -1149,17 +1168,23 @@ fun WindowContainerScope.HomePage() {
                 tide.lyricAtNs = android.os.SystemClock.elapsedRealtimeNanos()
                 tide.lyricRunning = if (direct.isActive) direct.isPlaying else media.isPlaying
             }
-            delay(if (direct.isActive && direct.isPlaying || !direct.isActive && media.isPlaying) 40L else 100L)
+            // The per-frame clock handles individual words. Only the two-line
+            // roster needs a timely wake-up near the next line.
+            val nextLine = targetCue?.lines?.getOrNull(1)?.start
+            val waitMs = if(nextLine == null) 40L else
+                ((nextLine-position)/tide.lyricRate.coerceIn(.1f,4f)).toLong().coerceIn(2L,40L)
+            delay(if (tide.lyricRunning) waitMs else 100L)
         }
     }
 
     // Lazily translate already-loaded lyrics when user turns "译" ON (zero reload / zero flicker!)
-    LaunchedEffect(bilingualEnabled, currentLyrics?.trackKey) {
+    LaunchedEffect(bilingualEnabled, currentLyrics) {
         val cur = currentLyrics ?: return@LaunchedEffect
         if (!bilingualEnabled || cur.lines.isEmpty()) return@LaunchedEffect
         if (cur.lines.any { !it.translation.isNullOrBlank() }) return@LaunchedEffect
-        val translatedLines = MusicCatalogRepository.translateLyricsToChinese(cur.trackKey, cur.lines)
-        if (lyricsPayload?.trackKey == cur.trackKey) {
+        val translationKey=cur.trackKey+"\u0000"+cur.source+"\u0000"+cur.lines.hashCode()
+        val translatedLines = MusicCatalogRepository.translateLyricsToChinese(translationKey, cur.lines)
+        if (lyricsPayload === cur) {
             lyricsPayload = cur.copy(lines = translatedLines)
         }
     }

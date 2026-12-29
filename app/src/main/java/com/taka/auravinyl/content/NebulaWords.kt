@@ -26,7 +26,7 @@ internal class NebulaWords(private val assets:android.content.res.AssetManager) 
     private val field = direct(1024*1024)
     // Each of the two stencils owns a stable cue id, even when adjacent
     // timestamps contain exactly the same text. Only the stencil is cached.
-    // Keep the reserved third stride zeroed for the existing JNI layout.
+    // The unused third stencil carries pluck events from this mesh slot.
     private val strokes = direct(3*(4+2*COUNT)*4)
     private val mapped = strokes.asFloatBuffer()
     private var last = 0L
@@ -34,23 +34,60 @@ internal class NebulaWords(private val assets:android.content.res.AssetManager) 
     private var serial = 0
     private var held: DustWindow? = null
     private var ids = IntArray(2)
+    private var previous:DustCue?=null
+    private var previousId=0
+    private var discontinuity=false
+    private val tags=FloatArray(COUNT)
+    private class Stencil(val points:FloatArray,val width:Float,val offsets:IntArray)
+    private var nextRow:DustWindow?=null
+    private val nextStencil=FloatArray(4+2*COUNT)
+    private val nextTags=FloatArray(COUNT)
+    // Device diagnostics are totals only. Never log titles, text, word IDs or positions.
+    private var summaryAt=0L
+    private var timedFrames=0
+    private var activeFrames=0
+    private var plainFrames=0
+    private var strikes=0
+    private var targeted=0
     private var changed = false
     private var settleOnSeek=false
     private var travel = 0f
     private var closed = false
     private var failed = false
+    var inkVisible = false
+        private set
     private var resting = true
-    private val masks = object : android.util.LruCache<String, Pair<FloatArray,Float>>(8) {}
+    private val masks = object : android.util.LruCache<String, Stencil>(8) {}
 
-    fun frame(world:ByteBuffer,t:Long,s:TideSession) {
+    fun frame(world:ByteBuffer,t:Long,s:TideSession,slot:java.nio.FloatBuffer,sampledMs:Long) {
+        inkVisible = false
         if (closed || failed) return
-        val cue=held?.lines?.firstOrNull()
         val paused=!s.lyricRunning
         val dt=if(last==0L) .016f else ((t-last)*1e-9f).coerceIn(.001f,.06f)
         last=t
-        val ms=s.dustTime + if(paused) 0L else ((t-s.lyricAtNs)/1000000L).coerceIn(0L,40L)
+        val ms=s.songClock(t)
+        // The frame clock may cross a line before the media collector wakes.
+        // Promote exactly the prepared second stencil with the same particle ID.
+        val next=nextRow
+        if(!paused && next!=null && ids[1]!=0 && ms>=next.lines[0].start &&
+            ms-next.lines[0].start<next.lines[0].span && ms-clock in 0L..220L){
+            previous=held?.lines?.firstOrNull()
+            previousId=ids[0]
+            ids[0]=ids[1]; ids[1]=0
+            mapped.position(0)
+            mapped.put(nextStencil)
+            mapped.put(4+2*COUNT,0f)
+            mapped.position(2*(4+2*COUNT)+16)
+            mapped.put(nextTags)
+            held=next
+            nextRow=null
+            changed=true
+        }
+        val cue=held?.lines?.firstOrNull()
         if(cue==null && resting){clock=ms;return}
-        val jump=clock<0 || ms-clock !in -125L..220L
+        val jump=discontinuity || clock<0 || ms-clock !in -125L..220L
+        discontinuity=false
+        if(jump){ previous=null;previousId=0 }
         val delta=if(paused) 0f else if(jump) dt else ((ms-clock)*.001f).coerceIn(0f,.055f)
         clock=ms
         if(changed) {
@@ -65,10 +102,73 @@ internal class NebulaWords(private val assets:android.content.res.AssetManager) 
         }
         try {
             val signature=ids[0]
+            val h=2*(4+2*COUNT)
+            val live=!s.deckOpen && s.handsEnabled && !paused && !jump && sampledMs>=0L && ms-sampledMs in -45L..140L
+            mapped.put(h,if(live && slot.get(56)>.5f) 1f else 0f)
+            mapped.put(h+1,if(live)slot.get(89) else 0f)
+            mapped.put(h+2,slot.get(148))
+            mapped.put(h+3,slot.get(149))
+            mapped.put(h+4,if(jump)1f else 0f)
+            mapped.put(h+5,slot.get(150))
+            mapped.put(h+6,slot.get(151))
+            // One compact header and an ownership table in the spare stencil.
+            // No search by lyric text: the ID travels with the promoted row.
+            val timed=cue!=null && cue.tokens.isNotEmpty()
+            val focus=cue?.atWord(ms) ?: 0
+            var hit=0
+            var hitRow=0
+            if(live && mapped.get(h)>0f && mapped.get(h+1)>0f && cue!=null){
+                val ahead=held?.lines?.getOrNull(1)
+                val old=previous
+                val target=when {
+                    sampledMs<cue.start && old!=null && old.key==cue.key -> {hitRow=previousId;old}
+                    ahead!=null && sampledMs>=ahead.start -> {hitRow=ids[1];ahead}
+                    else -> {hitRow=signature;cue}
+                }
+                hit=target.atWord(sampledMs)
+                if (sampledMs < target.start || sampledMs-target.start>=target.span) hitRow=0
+            }
+            mapped.put(h+7,if(timed)1f else 0f)
+            mapped.put(h+8,focus.toFloat())
+            mapped.put(h+9,hit.toFloat())
+            mapped.put(h+10,hitRow.toFloat())
+            var phase=0f
+            var weight=0f
+            if(focus>0 && cue!=null) {
+                val word=cue.tokens[focus-1]
+                val span=(word.endMs-word.startMs).coerceAtLeast(1)
+                val age=ms-word.startMs
+                phase=age.toFloat()/span
+                // Rapid speech changes the highlighted stroke, never the whole line.
+                val ramp=minOf(45f,.21f*span)
+                weight=(.45f+.55f*minOf(age,span-age)/ramp).coerceIn(0f,1f)
+            }
+            mapped.put(h+11,phase)
+            mapped.put(h+12,weight)
+            mapped.put(h+13,if(cue!=null && ms>=cue.start && ms-cue.start<cue.span)1f else 0f)
+            mapped.put(h+14,1f)
+            // During a real vocal gap, preserve sung ink but allow no strikes.
+            val completed=if(focus>0) focus-1 else cue?.startedWords(ms) ?: 0
+            mapped.put(h+15,completed.toFloat())
             val count=TideKernel.ink(field,world,strokes,dt,
                 if(signature==0 || (paused && settleOnSeek)) dt else delta,travel)
             if(count<0) error("bad star buffer")
-            resting=count==0
+            inkVisible = count > 0
+            if (!paused && cue!=null && ms>=cue.start && ms-cue.start<cue.span && inkVisible) {
+                if(timed) timedFrames++ else plainFrames++
+                if(focus>0) activeFrames++
+                if(mapped.get(h)>0f && mapped.get(h+1)>0f){
+                    strikes++
+                    if(hitRow>0 && hit>0)targeted++
+                }
+                if(summaryAt==0L)summaryAt=t
+                if(t-summaryAt>=3_000_000_000L){
+                    Log.i("WordPulse","timedFrames="+timedFrames+" activeFrames="+activeFrames+
+                        " plainFrames="+plainFrames+" plucks="+strikes+" targeted="+targeted)
+                    timedFrames=0;activeFrames=0;plainFrames=0;strikes=0;targeted=0;summaryAt=t
+                }
+            }
+            resting=count==0 && field.getInt(field.capacity()-48)==0
             if(!paused)settleOnSeek=false
         } catch (_:Exception){
             failed=true
@@ -82,7 +182,8 @@ internal class NebulaWords(private val assets:android.content.res.AssetManager) 
         try {
             val mask=withContext(Dispatchers.Default) {
                 val pts=FloatArray(2*COUNT)
-                pts to raster(text,pts,if(useHandwriting) script else Typeface.SANS_SERIF,useHandwriting)
+                val offsets=IntArray(WIDTH){-1}
+                Stencil(pts,raster(text,pts,if(useHandwriting) script else Typeface.SANS_SERIF,useHandwriting,offsets),offsets)
             }
             if(!closed)masks.put(text,mask)
         } catch(e:CancellationException){ throw e }
@@ -91,7 +192,10 @@ internal class NebulaWords(private val assets:android.content.res.AssetManager) 
 
     private fun clearRows(){
         if(held==null)return
+        previous=null;previousId=0;discontinuity=true
         held=null
+        nextRow=null
+        timedFrames=0;activeFrames=0;plainFrames=0;strikes=0;targeted=0;summaryAt=0L
         changed=true
         ids.fill(0)
         for(row in 0..1) mapped.put(row*(4+2*COUNT),0f)
@@ -110,18 +214,37 @@ internal class NebulaWords(private val assets:android.content.res.AssetManager) 
             val nextIds=IntArray(2)
             for(row in 0..1){
                 mapped.position(row*(4+2*COUNT))
-                if(row>=ready.size || ready[row].second<=0f){mapped.put(0f);continue}
+                if(row>=ready.size || ready[row].width<=0f){mapped.put(0f);continue}
                 val line=window.lines[row]
                 val prior=held?.lines?.indexOfFirst { it.start==line.start && it.text==line.text } ?: -1
                 if(prior>=0 && ids[prior]!=0) nextIds[row]=ids[prior] else {
                     serial=serial%1000000+1
                     nextIds[row]=serial
                 }
-                val points=ready[row].first
+                val points=ready[row].points
                 var height=0f
                 for(i in 1 until points.size step 2) height=maxOf(height,kotlin.math.abs(points[i]-.5f))
-                mapped.put(nextIds[row].toFloat()).put(ready[row].second)
+                mapped.put(nextIds[row].toFloat()).put(ready[row].width)
                     .put(line.span*.001f).put(height).put(points)
+            }
+            val currentLine=window.lines.first()
+            if(nextIds[0]!=ids[0]){
+                previous=held?.lines?.firstOrNull()
+                previousId=ids[0]
+            }
+            if(currentLine.tokens.isNotEmpty()){
+                val shape=ready[0]
+                markStrokes(currentLine.tokens,shape.offsets,shape.points,tags)
+                mapped.position(2*(4+2*COUNT)+16)
+                mapped.put(tags)
+            }
+            val preview=window.lines.getOrNull(1)
+            nextRow=null
+            if(preview!=null && nextIds[1]!=0) {
+                nextRow=DustWindow(listOf(preview),"")
+                mapped.position(4+2*COUNT)
+                mapped.get(nextStencil)
+                markStrokes(preview.tokens,ready[1].offsets,ready[1].points,nextTags)
             }
             held=window
             ids=nextIds
@@ -219,7 +342,7 @@ internal class NebulaWords(private val assets:android.content.res.AssetManager) 
             return 2f*extent/WIDTH
         }
 
-        fun raster(text: String,points:FloatArray,face:Typeface,hand:Boolean): Float {
+        fun raster(text: String,points:FloatArray,face:Typeface,hand:Boolean,offsets:IntArray): Float {
             val paint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
                 textLocale=java.util.Locale.SIMPLIFIED_CHINESE
                 typeface=face
@@ -250,6 +373,25 @@ internal class NebulaWords(private val assets:android.content.res.AssetManager) 
                 .setEllipsize(TextUtils.TruncateAt.END)
                 .setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE)
                 .build()
+            // Let Android shape the run first. The selection bounds already
+            // include kerning, centering, letter spacing and horizontal fit.
+            val elided=layout.getEllipsisCount(0)>0
+            val visible=if(elided)layout.getEllipsisStart(0) else layout.getLineEnd(0)
+            val path=android.graphics.Path()
+            val box=android.graphics.RectF()
+            var j=0
+            while(j<visible) {
+                val end=(j+Character.charCount(source.codePointAt(j))).coerceAtMost(visible)
+                if(!source[j].isWhitespace()){
+                    path.reset()
+                    layout.getSelectionPath(j,end,path)
+                    path.computeBounds(box,true)
+                    val a=(44.5f+box.left).toInt().coerceIn(0,WIDTH)
+                    val b=(44.5f+box.right).toInt().coerceIn(a,WIDTH)
+                    java.util.Arrays.fill(offsets,a,b,j)
+                }
+                j=end
+            }
             val image = Bitmap.createBitmap(WIDTH,HEIGHT,Bitmap.Config.ARGB_8888)
             val canvas = Canvas(image)
             canvas.translate(44f,(HEIGHT-layout.height)*.5f)

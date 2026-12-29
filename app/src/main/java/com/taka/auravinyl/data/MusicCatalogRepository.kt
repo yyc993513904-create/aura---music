@@ -4,6 +4,11 @@ import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -17,7 +22,12 @@ data class LyricLine(
     val timeMs: Long,
     val text: String,
     val translation: String? = null,
+    val words: List<TimedWord> = emptyList(),
+    val endMs: Long? = null,
 )
+
+/** Absolute track time in ms and a half-open UTF-16 range in the displayed original. */
+data class TimedWord(val startMs: Long, val endMs: Long, val from: Int, val until: Int)
 
 data class LyricsPayload(
     val trackKey: String,
@@ -86,7 +96,14 @@ object MusicCatalogRepository {
     private const val UA =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
-    private val lyricsCache = ConcurrentHashMap<String, LyricsPayload>()
+    private val lyricsHeaders = mapOf(
+        "User-Agent" to "Starstring v2.0.13 (https://github.com/yyc993513904-create/aura---music)"
+    )
+    // A media ID may arrive before credits and duration, and can survive a
+    // metadata correction. A line-only result must not mask the corrected query.
+    private data class LyricRequest(val title: String, val artist: String, val album: String, val duration: Long, val provider: String, val mediaId: String)
+    private data class CachedLyrics(val request: LyricRequest, val payload: LyricsPayload, val expires: Long)
+    private val lyricsCache = android.util.LruCache<String, CachedLyrics>(16)
     private val artworkUrlCache = ConcurrentHashMap<String, String>()
     private val spotifyTrackArtCache = ConcurrentHashMap<String, String>()
     private val mvSearchCache = ConcurrentHashMap<String, List<MusicVideoItem>>()
@@ -266,29 +283,67 @@ object MusicCatalogRepository {
 
     // --- Clean Synced Lyrics (LRCLIB with strict anti-garbage bilingual filtering) ---
 
+    // A recording has one clock. Race providers independently; publish a first
+    // usable view while the other is loading, then select a whole sheet once.
     suspend fun fetchLyrics(
-        trackKey: String,
-        title: String,
-        artist: String,
-        album: String,
-        durationMs: Long,
-    ): LyricsPayload {
-        lyricsCache[trackKey]?.let { return it }
-        if (title.isBlank()) {
-            return LyricsPayload(trackKey, emptyList(), isSynced = false, isInstrumental = false)
+        trackKey:String, title:String, artist:String, album:String, durationMs:Long,
+        source:String="", mediaId:String="", onReady: (LyricsPayload) -> Unit = {}
+    ):LyricsPayload = coroutineScope {
+        val request=LyricRequest(title.trim(),artist.trim(),album.trim(),durationMs,source,mediaId)
+        val cached=lyricsCache.get(trackKey)
+        if(cached?.request==request && cached.expires>android.os.SystemClock.elapsedRealtime())
+            return@coroutineScope cached.payload
+        val empty=LyricsPayload(trackKey, emptyList(),false,false)
+        if(title.isBlank())return@coroutineScope empty
+        val inbox=Channel<List<LyricsPayload>>(2)
+        fun query(job:suspend ()->List<LyricsPayload>){
+            launch(Dispatchers.IO) {
+                val result=try { job() }
+                    catch(e:CancellationException){throw e}
+                    catch(_:Exception){emptyList()}
+                inbox.send(result)
+            }
         }
+        query { fetchLrc(trackKey,title,artist,album,durationMs) }
+        query {
+            val task=currentCoroutineContext()
+            val deadline=android.os.SystemClock.elapsedRealtime()+7500L
+            AmllCatalog.fetch(trackKey,title,artist,album,durationMs,source,mediaId){url->
+                task.ensureActive()
+                val left=deadline-android.os.SystemClock.elapsedRealtime()
+                if(left<300L)null else httpGet(url,lyricsHeaders,2_000_000,minOf(3600,left.toInt()))
+            }
+        }
+        val first=inbox.receive()
+        val immediate=withContext(Dispatchers.Default){ LyricChoice.choose(first) }
+        if(immediate!=null && immediate.isSynced && immediate.lines.isNotEmpty())onReady(immediate)
+        val second=inbox.receive()
+        val chosen=withContext(Dispatchers.Default){
+            // Stable tie order, independent of network arrival.
+            LyricChoice.choose((first+second).sortedBy { if(it.source=="LRCLIB")0 else 1 }) ?: empty
+        }
+        currentCoroutineContext().ensureActive()
+        Log.i("WordPulse","selection="+chosen.source+" rows="+chosen.lines.size+
+            " timedRows="+chosen.lines.count{it.words.isNotEmpty()}+" tokens="+chosen.lines.sumOf{it.words.size}+
+            " lr="+(first+second).count{it.source=="LRCLIB"}+" amll="+(first+second).count{it.source=="AMLL"})
+        if(chosen.lines.isNotEmpty() || chosen.isInstrumental){
+            val ttl=if(chosen.lines.any{it.words.isNotEmpty()})900000L else 30000L
+            lyricsCache.put(trackKey,CachedLyrics(request,chosen,android.os.SystemClock.elapsedRealtime()+ttl))
+        }
+        chosen
+    }
 
-
-        return withContext(Dispatchers.IO) {
-            val cleanTitle = cleanTrackName(title)
-            val cleanArtist = artist.split(",", "、", "·").firstOrNull()?.trim().orEmpty()
+    private suspend fun fetchLrc(trackKey:String,title:String,artist:String,album:String,durationMs:Long):
+        List<LyricsPayload> = coroutineScope {
+            val cleanTitle = LrclibWords.searchTitle(title)
+            val cleanArtist = LrclibWords.primaryArtist(artist)
             val durSec = (durationMs / 1000L).toInt()
 
             val candidates = mutableListOf<JSONObject>()
 
             // 1. Exact endpoint
             val exactParams = buildString {
-                append("track_name=").append(URLEncoder.encode(cleanTitle, "UTF-8"))
+                append("track_name=").append(URLEncoder.encode(title.trim(), "UTF-8"))
                 if (cleanArtist.isNotBlank()) {
                     append("&artist_name=").append(URLEncoder.encode(cleanArtist, "UTF-8"))
                 }
@@ -299,7 +354,10 @@ object MusicCatalogRepository {
                     append("&duration=").append(durSec)
                 }
             }
-            httpGet("https://lrclib.net/api/get?$exactParams")?.let { body ->
+            val exact=async(Dispatchers.IO){httpGet("https://lrclib.net/api/get?$exactParams",lyricsHeaders,2_000_000,4600)}
+            val q = URLEncoder.encode("$cleanTitle $cleanArtist".trim(), "UTF-8")
+            val broad=async(Dispatchers.IO){httpGet("https://lrclib.net/api/search?q=$q",lyricsHeaders,4_000_000,4600)}
+            exact.await()?.let { body ->
                 runCatching {
                     val o = JSONObject(body)
                     if (!o.has("statusCode") || o.optInt("statusCode") < 400) {
@@ -309,24 +367,37 @@ object MusicCatalogRepository {
             }
 
             // 2. Search endpoint (often has cleaner non-bilingual synced versions!)
-            val q = URLEncoder.encode("$cleanTitle $cleanArtist".trim(), "UTF-8")
-            httpGet("https://lrclib.net/api/search?q=$q")?.let { searchBody ->
+            broad.await()?.let { searchBody ->
                 runCatching {
                     val arr = JSONArray(searchBody)
-                    for (i in 0 until minOf(arr.length(), 10)) {
-                        candidates.add(arr.getJSONObject(i))
+                    for (i in 0 until minOf(arr.length(), 20)) {
+                        arr.optJSONObject(i)?.let { candidates.add(it) }
                     }
                 }
             }
 
             var bestObj: JSONObject? = null
+            val clocks=mutableListOf<Pair<Int,LyricsPayload>>()
             var bestScore = Int.MIN_VALUE
             for (o in candidates) {
-                val synced = o.optString("syncedLyrics")
-                val plain = o.optString("plainLyrics")
+                val synced = o.lyricField("syncedLyrics")
+                val plain = o.lyricField("plainLyrics")
                 val instr = o.optBoolean("instrumental", false)
+                val d = o.optDouble("duration", -1.0)
+                val recordedTitle = o.lyricField("trackName").trim()
+                // Word sync and syncedLyrics may have entirely different line breaks.
+                // Never attach a time by line index or borrow words from another result.
+                val words = if (!instr && o.optBoolean("hasWordSync", false) &&
+                    LrclibWords.matches(title, artist, album, durationMs, recordedTitle,
+                        o.lyricField("artistName"), o.lyricField("albumName"), d)
+                ) {
+                    val timed = LrclibWords.parse(o.lyricField("lyricsfile"), durationMs, ::sanitizeLyricText)
+                    timed.filterIndexed { idx, line -> !isLeadingMetadataLine(line.text, idx) }
+                        .ifEmpty { timed }.takeIf { list -> list.any { it.words.isNotEmpty() } }.orEmpty()
+                } else emptyList()
                 var score = 0
-                if (synced.isNotBlank()) score += 120
+                if (words.isNotEmpty()) score += 300
+                else if (synced.isNotBlank()) score += 120
                 else if (plain.isNotBlank()) score += 45
                 else if (instr) score += 20
                 else continue
@@ -334,18 +405,15 @@ object MusicCatalogRepository {
                 // Heavily penalize noisy "| translation" fan-subbed versions!
                 val sample = synced.ifBlank { plain }
                 val pipeCount = sample.count { it == '|' }
-                if (pipeCount >= 3) score -= 110
+                if (words.isEmpty() && pipeCount >= 3) score -= 110
 
-                val d = o.optDouble("duration", -1.0)
                 if (durSec > 10 && d > 0) {
                     val diff = kotlin.math.abs(d - durSec)
                     if (diff < 3) score += 40
                     else if (diff < 8) score += 20
                     else if (diff > 25) score -= 35
                 }
-                // Search may strip "Live" or "Acoustic". Prefer the actual
-                // recording within the same results, retaining a plain fallback.
-                val recordedTitle = o.optString("trackName").trim()
+                // Prefer matching titles when there are multiple valid recordings.
                 if (recordedTitle.equals(title.trim(), ignoreCase = true)) score += 35
                 else if (recordedTitle.equals(cleanTitle, ignoreCase = true)) score += 20
                 if (album.isNotBlank() && o.optString("albumName").trim().equals(album.trim(), ignoreCase = true))
@@ -354,24 +422,28 @@ object MusicCatalogRepository {
                     o.optString("artistName").contains(cleanArtist, ignoreCase = true)
                 ) score += 25
 
+                if(words.isNotEmpty()) {
+                    clocks+=score to LyricsPayload(trackKey,words,true,false)
+                }
                 if (score > bestScore) {
                     bestScore = score
                     bestObj = o
+
                 }
             }
 
-            val parsed = bestObj?.let { parseLrclibObject(trackKey, it) }
-                ?: LyricsPayload(trackKey, emptyList(), isSynced = false, isInstrumental = false)
-            lyricsCache[trackKey] = parsed
-            parsed
-        }
+            if(clocks.isNotEmpty())clocks.sortedByDescending{it.first}.map{it.second}
+            else listOfNotNull(bestObj?.let { parseLrclibObject(trackKey,it) })
     }
+
+    // JSONObject.NULL would otherwise become the literal lyric "null" on Android.
+    private fun JSONObject.lyricField(key: String): String = (opt(key) as? String).orEmpty()
 
     private fun parseLrclibObject(trackKey: String, obj: JSONObject): LyricsPayload? {
         return runCatching {
             val instrumental = obj.optBoolean("instrumental", false)
-            val synced = obj.optString("syncedLyrics")
-            val plain = obj.optString("plainLyrics")
+            val synced = obj.lyricField("syncedLyrics")
+            val plain = obj.lyricField("plainLyrics")
 
             if (synced.isNotBlank()) {
                 val lines = parseLrc(synced)
@@ -1183,18 +1255,29 @@ object MusicCatalogRepository {
             .ifBlank { raw.trim() }
     }
 
-    private fun httpGet(url: String, headers: Map<String, String> = emptyMap()): String? {
+    private fun httpGet(url: String, headers: Map<String, String> = emptyMap(), maxChars: Int? = null, timeoutMs:Int?=null): String? {
         return runCatching {
             val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 7000
-                readTimeout = 8000
+                connectTimeout = timeoutMs ?: 7000
+                readTimeout = timeoutMs ?: 8000
                 instanceFollowRedirects = true
                 setRequestProperty("User-Agent", UA)
                 headers.forEach { (k, v) -> setRequestProperty(k, v) }
             }
             try {
                 if (conn.responseCode !in 200..299) return@runCatching null
-                conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                conn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                    if (maxChars == null) return@use reader.readText()
+                    val buffer = CharArray(8192)
+                    val body = StringBuilder()
+                    while (true) {
+                        val size = reader.read(buffer)
+                        if (size < 0) break
+                        if (body.length + size > maxChars) return@use null
+                        body.append(buffer, 0, size)
+                    }
+                    body.toString()
+                }
             } finally {
                 conn.disconnect()
             }

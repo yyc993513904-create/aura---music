@@ -189,6 +189,8 @@ internal class TideSession(private val context:Context) {
     var dustFollowing = ""
     var lyricAtNs = 0L
     var lyricRunning = false
+    var lyricRate = 1f
+    fun songClock(now:Long)=wordClock(dustTime,lyricAtNs,now,lyricRunning,lyricRate)
     var lyricAgeMs = 0L
     var lyricSpanMs = 0L
     var lyricLine by mutableStateOf("")

@@ -45,11 +45,16 @@ internal class TideMeter {
     private var responses=0
     private var reaction=0L
     private var maxResponse=0L
+    private var longFrames=0
+    private var skipped=0
+    private var inkFrames=0
+    private var coastFrames=0
+    private var mistFrames=0
     fun reset(){
-        start=0L;last=0L;count=0;worst=0L;work=0L;build=0L;rejected=0;bins.fill(0);responses=0;reaction=0L;maxResponse=0L
+        start=0L;last=0L;count=0;worst=0L;work=0L;build=0L;rejected=0;bins.fill(0);responses=0;reaction=0L;maxResponse=0L;longFrames=0;skipped=0;inkFrames=0;coastFrames=0;mistFrames=0
     }
     fun retry(){ rejected++ }
-    fun commit(from:Long,calc:Long,actionAt:Long){
+    fun commit(from:Long,calc:Long,actionAt:Long,ink:Boolean,coast:Boolean,flow:Boolean){
         val now=SystemClock.elapsedRealtimeNanos()
         if(start==0L){start=now;last=now;return}
         if(actionAt>0L){
@@ -57,13 +62,18 @@ internal class TideMeter {
             responses++;reaction+=us;maxResponse=max(maxResponse,us)
         }
         val gap=(now-last)/1000L
+        if(gap>16667L)longFrames++
+        if(gap>22222L)skipped++
+        if(ink)inkFrames++
+        if(coast)coastFrames++
+        if(flow)mistFrames++
         bins[(gap/100L).toInt().coerceIn(0,255)]++
         last=now;worst=max(worst,gap);work+=now-from+calc;build+=calc;count++
         val dt=(now-start)/1000L
         if(dt>=995000L){
             var total=0;var rank=0
             while(rank<255 && total+bins[rank]<(count*95+99)/100){total+=bins[rank];rank++}
-            Log.i("TidePerf","frames="+count+" dtUs="+dt+" maxUs="+worst+" p95Us="+((rank+1)*100)+" workUs="+(work/1000/count)+" retries="+rejected+" calcUs="+(build/1000/count)+" actionFrames="+responses+" actionUs="+reaction+" actionMaxUs="+maxResponse)
+            Log.i("TidePerf","frames="+count+" dtUs="+dt+" maxUs="+worst+" p95Us="+((rank+1)*100)+" workUs="+(work/1000/count)+" retries="+rejected+" calcUs="+(build/1000/count)+" actionFrames="+responses+" actionUs="+reaction+" actionMaxUs="+maxResponse+" over16="+longFrames+" over22="+skipped+" inkFrames="+inkFrames+" coastFrames="+coastFrames+" mistFrames="+mistFrames)
             reset();start=now;last=now
         }
     }
@@ -84,11 +94,11 @@ internal class TideGeometry(private val ride:TideSession,private val textures:Li
     private val glints=bands+8*65*7+4*49*7+2*97*9+10*33*5+2*49*5
     private val verts=glints+640*3
     private val dustIndices=(n+fine+640)*3
-    private val haze=dustIndices+(stars+halos)*6+(rows-1)*(cols-1)*leaves*6
+    private val echoes=384
+    private val haze=dustIndices+(stars+halos+echoes)*6+(rows-1)*(cols-1)*leaves*6
     private val panes=haze+6*6*(8*64+4*48)+6*8*2*96+6*4*10*32+6*4*2*48
     // The independent Lyra build never sends a film/ridge weight.
-    // Leave the shared native vertex ABI intact but do not submit 4,944
-    // empty triangles per eye for those disabled layers.
+    // The first 384 independent quads here reuse the old inactive vertex range.
     private val indexCount=panes+6*2*64*6
     private val buffer=ByteBuffer.allocateDirect(verts*24).order(ByteOrder.nativeOrder())
     private val scratch=ByteBuffer.allocateDirect(n*32*4).order(ByteOrder.nativeOrder())
@@ -118,7 +128,7 @@ internal class TideGeometry(private val ride:TideSession,private val textures:Li
     private val registration=StageRegistration()
     init{
         check(baseVerts==65473 && glints==83107 && verts==85027)
-        val q=dustIndices+halos*6
+        val q=dustIndices+(halos+echoes)*6
         val d=RawMeshDescriptorBuilder().use{ b->
             b.streamLayout(RawMeshStreamLayout(0,0,24))
              .streamAttribute(RawMeshStreamAttribute(MeshVertexAttribute.POSITION,MeshVertexAttributeType.FLOAT3,false,0,0))
@@ -127,7 +137,7 @@ internal class TideGeometry(private val ride:TideSession,private val textures:Li
              .vertexCount(verts).indexCount(indexCount).indexType(MeshIndexSizeType.UNSIGNED_INT).isDynamic(true)
              .boundingBox(BoundingBox(Vector3.ZERO,Vector3(38f,38f,38f)))
              .addSubMesh(0,dustIndices,0,"current",PrimitiveType.TRIANGLES)
-             .addSubMesh(dustIndices,halos*6,1,"vapour",PrimitiveType.TRIANGLES)
+             .addSubMesh(dustIndices,(halos+echoes)*6,1,"vapour",PrimitiveType.TRIANGLES)
              .addSubMesh(q,haze-q,2,"wake",PrimitiveType.TRIANGLES)
              .addSubMesh(haze,panes-haze,4,"silhouette",PrimitiveType.TRIANGLES)
              .addSubMesh(panes,indexCount-panes,3,"horizon",PrimitiveType.TRIANGLES).build()
@@ -139,8 +149,9 @@ internal class TideGeometry(private val ride:TideSession,private val textures:Li
                 for(i in 0 until n*3)w.put(i)
                 for(i in baseVerts until bands)w.put(i)
                 for(i in glints until verts)w.put(i)
-                for(i in 0 until stars+halos){
-                    val j=n*3+i*4
+                // Quads of diffused light sit on actual ink samples. No strips between hands and type.
+                for(i in 0 until stars+halos+echoes){
+                    val j=if(i<halos)n*3+i*4 else if(i<halos+echoes)first+910+(i-halos)*4 else n*3+(i-echoes)*4
                     w.put(j).put((j+1)).put((j+2))
                     w.put((j+2)).put((j+1)).put((j+3))
                 }
@@ -191,6 +202,8 @@ internal class TideGeometry(private val ride:TideSession,private val textures:Li
         var kickAt=0L
         var snapAt=0L
         var submitted=0L
+        var songMs=-1L
+        var songSerial=Long.MIN_VALUE
         var begin=0L
         var end=0L
     }
@@ -369,6 +382,8 @@ internal class TideGeometry(private val ride:TideSession,private val textures:Li
             p.put(39,max(kick,oldKick))
             p.put(40,max(snap,oldSnap))
             f.epoch=epoch;f.film=film;f.entering=enteringNow
+            f.songMs=if(s.lyricRunning && !s.deckOpen && s.lyricsVisible) s.songClock(t) else -1L
+            f.songSerial=serial
             sent=t;f.submitted=SystemClock.elapsedRealtimeNanos()
             queued=f
             if(!busy){busy=true;watchdog=f.submitted;launch=true}
@@ -386,10 +401,13 @@ internal class TideGeometry(private val ride:TideSession,private val textures:Li
         // tracking, physical movement, display scan-out and compositor delay.
         // Copy counters before recycling this slot; never read a reused buffer.
         val actionAt=if(show.params.get(89)>0f)show.submitted else 0L
+        val flowing=show.params.get(152)>.05f
+        val coasting=flowing && actionAt==0L && show.params.get(57)==0f && show.params.get(91)<5f
         val accepted=try {
             // Glyphs exclude contact donors. Do their work before the last
             // read of tracking data, keeping the simulation input unchanged.
-            words?.frame(completed,t,s)
+            if(show.songSerial!=serial)show.songMs=-1L
+            words?.frame(completed,t,s,show.params,show.songMs)
             val contactMask=show.params.get(95).toInt()
             if(contactMask>0){
                 // Ephemeral contact neighbourhoods for the two hands, tint and growth.
@@ -413,7 +431,7 @@ internal class TideGeometry(private val ride:TideSession,private val textures:Li
             return
         }
         lastUpload=t
-        if(s.active)meter.commit(t,cost,actionAt) else meter.reset()
+        if(s.active)meter.commit(t,cost,actionAt,words?.inkVisible==true,coasting,flowing) else meter.reset()
         if(lastStats==0L)lastStats=t
         val copied=(SystemClock.elapsedRealtimeNanos()-t)/1000L
         val age=if(previousStart>0L)(t-previousStart)/1000L else 0L
