@@ -158,9 +158,10 @@ struct Horizon {
 #include "Orbit.h"
 #include "MusicLight.h"
 #include "AlbumInk.h"
+#include "PluckCurrent.h"
 struct Ensemble;
 struct DriftBuffer;
-struct Frame {const DriftBuffer* drift=nullptr;Horizon sky;float filmWeight,ridgeWeight;Follow* follow;float* xyz; float source[3];float ramp,kernel;Tide undertow;Music music;Rip wave;Film* bloom;float inertia[5];Frame* pigment;const Orbit* orbit=nullptr;const Ensemble* interaction=nullptr;const AlbumInk* entry=nullptr;const MusicLight* lighting=nullptr;};
+struct Frame {const PluckCurrent* handFlow=nullptr;const DriftBuffer* drift=nullptr;Horizon sky;float filmWeight,ridgeWeight;Follow* follow;float* xyz; float source[3];float ramp,kernel;Tide undertow;Music music;Rip wave;Film* bloom;float inertia[5];Frame* pigment;const Orbit* orbit=nullptr;const Ensemble* interaction=nullptr;const AlbumInk* entry=nullptr;const MusicLight* lighting=nullptr;};
 struct Vertex {float x,y,z; __fp16 u,v,r,g,b,a;};
 #include "Ensemble.h"
 static_assert(sizeof(Vertex)==24 && BASE_TOTAL==65473 && FLOW_START==80967 && HAND_START==83107 && TOTAL==85027);
@@ -1170,6 +1171,7 @@ inline void veilLayers(Frame& s, Vertex* dest, float gate, bool background,const
                     zz+=leave*(.96f*slow+1.53f*coda+1.18f*strength);
                 }
                 float X=xx*cs-yy*sn+centerX;float Y=yy*cs+xx*sn+centerH;
+                if(!outer && s.handFlow)s.handFlow->roll(X,Y,zz,a,sign);
                 const float d2=X*X+Y*Y+zz*zz;
                 // Soft depth limit avoids clipping a sheet through the player.
                 // Keep the original brightness guard from the unbounded position.
@@ -1709,6 +1711,7 @@ struct LivingField {
     struct Moment { V p,v; float mass; };
     struct Binding { uint16_t a,b,c,tint; float u,v; };
     struct Family { V p,push,spin; float band,accent; };
+    PluckCurrent handFlow{};
     Parcel body[count];
     V past[count], interpolated[count];
     Binding binding[displayed];
@@ -1732,6 +1735,7 @@ struct LivingField {
         return d>r*r ? v*(r/sqrt(d)) : v;
     }
     void reset() {
+        handFlow={};
         uint32_t state=87081;
         auto next=[&]() { state^=state<<13;state^=state>>17;state^=state<<5;return state; };
         auto rnd=[&]() {return float(next()>>8)*(1.f/16777216.f);};
@@ -1786,6 +1790,8 @@ struct LivingField {
         // A cold start stays exactly stationary. Waiting for a system
         // permission must not perturb a track's initial conditions. A silent
         // tail dissipates, then preserves the last shape instead of reseeding.
+        handFlow.evolve(dt,clamp(lo,0.f,1.f),clamp(hi,0.f,1.f),
+            clamp(max(bins[35],bins[36]),0.f,1.f),clamp(.53f*mid+.47f*bins[38],0.f,1.f));
         if(!active && asleep)return;
         if(!active && drive<1.e-9f) {
             for(int i=0;i<count;++i) {
@@ -1908,6 +1914,11 @@ struct LivingField {
             acc+=r*(V{.065f,.14f,.032f,0.f}+V{.026f,.042f,.017f,0.f}*r*r);
             acc+=(.13f+charge*(.16f+.20f*tone))*cross(pole,v);
             acc-=d*((.12f+.27f*tone+.38f*push)/(.24f+sq(d)));
+            if(handFlow.activity>.00035f){
+                float fx=0,fy=0,fz=0;
+                handFlow.spinForce(-r[0],-r[1],-r[2],tone,push,fx,fy,fz);
+                acc+=V{fx,fy,fz,0.f};
+            }
             V moving=limit((v+limit(acc,10.5f)*(dt*drive))*damping,3.85f);
             correction+=moving;
             body[i].v=moving;
@@ -2216,11 +2227,23 @@ struct LiveWorld {
         drift.step=clamp(dt*90.f,.25f,1.f);
         s.drift=moving?&drift:nullptr;
         concert.step(dt,extra,play,ramp,s.music);
+        // Exactly once after a real accepted pluck. Retain immediate light
+        // on the live mesh. The impulse feeds the next fixed integration step,
+        // including when display rate is higher than physics rate.
+        if(ramp<.01f)field.handFlow={};
+        for(int j=0;j<2;j++)if(concert.sound.hits&(1u<<j)){
+            const auto& silk=concert.silk;
+            const auto dir=silk.touch[j].direction;
+            field.handFlow.push(j,silk.attack[j],silk.site[j],dir.dot(silk.axis),-dir.dot(silk.up));
+        }
+        s.handFlow=&field.handFlow;
         auto view=pose.prepare(s,dt,orbit.comfort?.80f:.40f);
         render(view,dest);
         seat(dest,depth,ramp,orbit.comfort);
         concert.transform(dest,dt,play);
         concert.finish(dest,play,illumination);
+        // Clear the local ink glows even on frames without a lyric upload.
+        memset(dest+BASE_TOTAL-OPAL-FACETS,0,(OPAL+FACETS)*sizeof(Vertex));
         if(play.enabled)Reach::detail(dest,extra,(play.near.hand[0].live?1u:0u)|(play.near.hand[1].live?2u:0u));
         filter.cloud=ramp>.49f;
         filter.veil=ramp>.54f;
@@ -2228,6 +2251,7 @@ struct LiveWorld {
     }
 };
 #include "LyricField.h"
+#include "InkShelter.h"
 #ifndef HOST_CHECK
 extern "C" JNIEXPORT jint JNICALL Java_com_taka_auravinyl_content_TideKernel_ink(
     JNIEnv* env,jobject,jobject state,jobject world,jobject points,
@@ -2240,8 +2264,11 @@ extern "C" JNIEXPORT jint JNICALL Java_com_taka_auravinyl_content_TideKernel_ink
     auto mask=static_cast<const float*>(env->GetDirectBufferAddress(points));
     if(!s||!w||!mask)return -1;
     int count=Lyric::draw(*s,w,mask,dt,motion,travel);
+    InkShelter::apply(*s,w);
     // Numeric ownership only. The lab can audit rotations without any text.
     const auto capacity=env->GetDirectBufferCapacity(state);
+    uint32_t trace[4]={s->ring.count,s->ring.caught,s->ring.notes,s->ring.home};
+    memcpy(reinterpret_cast<char*>(s)+capacity-48,trace,sizeof(trace));
     uint32_t audit[8]={uint32_t(s->owners[0]),uint32_t(s->owners[1]),uint32_t(s->owners[2]),
         uint32_t(s->departing),s->epoch,s->shared,s->departing&&!s->current?1u:0u,s->settled?1u:0u};
     memcpy(reinterpret_cast<char*>(s)+capacity-sizeof(audit),audit,sizeof(audit));
@@ -2316,7 +2343,10 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_taka_auravinyl_content_TideKernel
     p[96]=c.constellation;auto tint=c.paint.body;auto accent=c.paint.accent;
     p[97]=tint.x;p[98]=tint.y;p[99]=tint.z;
     p[100]=accent.x;p[101]=accent.y;p[102]=accent.z;p[103]=0.f;
-    static_assert(NearSilk::refs==44);silk.sample(p+104);
+    static_assert(NearSilk::refs==44);silk.sample(p+104); p[148]=c.sound.lane[0].spot;p[149]=c.sound.lane[1].spot;p[150]=c.song;p[151]=c.wind;
+    // Internal scalar diagnostics for the simulator. No joint data.
+    p[152]=w.field.handFlow.activity;
+    p[153]=w.field.handFlow.side[0].spin;p[154]=w.field.handFlow.side[1].spin;
     // A released strand still needs the last-moment binocular clearance
     // check, even if neither hand is visible. Low bits denote live hands.
     const int liveHands=int(g.near.hand[0].live)+2*int(g.near.hand[1].live);

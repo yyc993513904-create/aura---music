@@ -4,20 +4,32 @@
 namespace Lyric {
 constexpr int grains=8192, capacity=7744;
 struct Body { float x,y,d,size,r,g,b; };
-struct Source { Body from,live; int id; float phase,drift,tint; };
+struct Source { Body from,live; int id; float phase,drift,tint; int word; };
 constexpr float widthM=1.99f,heightM=widthM*256.f/1664.f;
 constexpr int bins=21;
 struct Light {float r,g,b,level,slope,height;};
 constexpr int stride=4+2*grains, budget=2016, rowCount=2;
 static_assert(budget*rowCount==4032);
 constexpr float rowScale[rowCount]={1.20f,1.05f};
+#include "WordPulse.h"
 struct Row {
     Source stars[budget];
     int count,serial,index;
     float progress,travel,spread,brief;
-    bool returning,sliding;
+    bool returning,sliding,timed;
+};
+struct Trail {
+    static constexpr int limit=584;
+    struct Ash { Body start; int id; float a,b,c; };
+    struct Flight { Ash mote[limit]; int n; float age,length,accent,phase; } wave[3];
+    struct Tone {float heat,ring,site,age,soft,vib,old; } voice[2];
+    unsigned count,caught,notes,home;
+    float clock,life,song,wind,chord,envelope,instant,phase;
+    int mask,active;
 };
 struct Field {
+    Trail ring;
+    WordPulse pulse;
     Light l[bins]; float phase,lastAge,lean,swell,passage,crest,opacity;
     Row rows[2];
     int count,primary,owners[3],departing;
@@ -161,6 +173,17 @@ inline Body origin(const Vertex* v) {
     return {1.90f*arc*p.x/radial, .09f+1.90f*arc*h/radial,clamp(dist*.60f,1.9f,6.f),
             .95f*sqrtf(size2)/dist,float(v[0].r),float(v[0].g),float(v[0].b)};
 }
+// Reuse dormant particle slots if the previous couplet still has a trail.
+// Keep the UVs when a live but dimmed source is available. A culled
+// triangle is restored from the original atlas only while it is spoken for.
+inline void ensureAtlas(Vertex* v,int id){
+    if(v[0].a>0.f)return;
+    float u=(48.5f+(id&3))*.015625f,w=1.f-10.5f*.0625f;
+    float x=3.1f*(noise(id+37)-.5f),y=2.06f+noise(id+21),d=-3.6f-noise(id+119);
+    put(v[0],x-.003f,y,d,u-.0065f,w-.0156f,0,0,0);
+    put(v[1],x+.003f,y,d,u+.0065f,w-.0156f,0,0,0);
+    put(v[2],x,y+.003f,d,u,w+.03068f,0,0,0);
+}
 inline void recruit(Field& f,Row& row,Vertex* world) {
     constexpr int binsX=192;
     int start[binsX]={}, n=0;
@@ -191,6 +214,22 @@ inline void recruit(Field& f,Row& row,Vertex* world) {
             int i=sorted[band][(j*total+total/2)/keep];
             auto a=origin(world+3*i);
             int b=clamp(int((a.x+3.9f)*(binsX/7.8f)),0,binsX-1);
+            start[b]++;bucket[n]=b;ids[n++]=i;
+        }
+    }
+    if(n<budget && f.ring.count){
+        for(int pass=0;pass<2 && n<budget;pass++)for(int q=0;q<N && n<budget;q++){
+            int i=(q*4051+137)&(N-1),j=i&31;
+            if(f.excluded[i]||layout.id[i]||j==2||j==10||j==22)continue;
+            auto v=world+3*i;
+            if(pass==0){
+                if(v->a<=0.f||float(v->r)+float(v->g)+float(v->b)>.00005f)continue;
+                if(-v->z<.9f)continue;
+            }else {
+                if(v->a>0.f||!DustMask::get().omit[i])continue;
+                ensureAtlas(v,i);
+            }
+            int b=clamp(int((origin(v).x+3.9f)*(binsX/7.8f)),0,binsX-1);
             start[b]++;bucket[n]=b;ids[n++]=i;
         }
     }
@@ -235,10 +274,14 @@ inline void stamp(Vertex* v, Body a, float weight){
         m.b=blend(float(m.b),a.b,weight);
     }
 }
+#include "AfterSong.h"
 // This is one world mesh. Each row holds the same particles from the time
 // it joins the bottom until it drifts off the top. The preview moves up
 // immediately while the new preview waits for the departing stars.
 inline int draw(Field& f, Vertex* world, const float* data, float dt,float motion,float travel) {
+    touch(f,data+2*stride,dt);
+    const float* controls=data+2*stride;
+    f.pulse.read(controls,int(data[0]),f.ring.mask,dt);
     const float step=clamp(motion,0.f,.06f);
     const float span=data[2];
     const float slide=clamp(.295f*span,.045f,.218f);
@@ -260,6 +303,7 @@ inline int draw(Field& f, Vertex* world, const float* data, float dt,float motio
         for(int i=0;i<rowCount;i++)if(keys[i]==row.serial)wanted=i;
         if(wanted<0) {
             if(!row.returning){
+                if(row.index==0)gather(f,row);
                 row.returning=true;
                 row.progress=0.f;
                 row.travel=keys[0]?slide:(.395f+row.index*.045f);
@@ -267,7 +311,7 @@ inline int draw(Field& f, Vertex* world, const float* data, float dt,float motio
             }
             row.progress+=step;
             if(row.progress>=row.travel){
-                for(int j=0;j<row.count;j++)f.excluded[row.stars[j].id]=0;
+                for(int j=0;j<row.count;j++){auto& state=f.excluded[row.stars[j].id]; if(state==1)state=0;}
                 row.count=0;
                 freed[k]=true; // Leave the natural sky untouched for at least one upload.
             }
@@ -296,7 +340,7 @@ inline int draw(Field& f, Vertex* world, const float* data, float dt,float motio
         if(!row.count)break;
         row.serial=keys[i];
         row.index=i;
-        row.returning=row.sliding=false;
+        row.returning=row.sliding=row.timed=false;
         row.progress=0.f;
         // Short lines have already spent part of their span lifting the
         // old line. Leave the next words enough settled time for a glance.
@@ -319,7 +363,7 @@ inline int draw(Field& f, Vertex* world, const float* data, float dt,float motio
             }
         }
     }
-    if(!f.count){ f.opacity=f.passage=0.f;return 0; }
+    if(!f.count){ f.opacity=f.passage=0.f; carry(f,world,dt);return 0; }
     bool fresh=f.phase==0.f;
     f.sample(world,clamp(dt,.001f,.07f));
     float follow=fresh?1.f:1.f-expf(-min(dt,.065f)*.86f);
@@ -351,10 +395,36 @@ inline int draw(Field& f, Vertex* world, const float* data, float dt,float motio
             const float w=easeBloom((radius+.09f-fabsf(h))*5.5f)
                          *easeBloom((1.30f-fabsf(x))*2.55f);
             if(w<=0.f)continue;
-            const float k=1.f-.49f*f.opacity*w;
+            const float k=1.f-.66f*f.opacity*w;
             for(int n=0;n<4;n++){
                 q[n].r=float(q[n].r)*k; q[n].g=float(q[n].g)*k; q[n].b=float(q[n].b)*k;
             }
+        }
+    }
+    // A feathered exposure change under the ink curbs the glare of a
+    // passing strand. Touch only the sky, before the nearer material.
+    if(f.opacity>.001f){
+        // Preserve the interior of the cloud. Only lower exposure where
+        // distant glints are crossing the two reading baselines.
+        for(int id=0;id<N;id++){
+            Vertex* v=world+id*3;
+            if(f.excluded[id]||v->a<.001f||v->z>-.98f)continue;
+            float k=-1.90f/v->z,x=v->x*k;
+            if(abs(x)>.82f)continue;
+            float y=(v->y-1.65f)*k+.09f-arch(f,x);
+            float distance=min(abs(y-baseline[0]),abs(y-baseline[1]));
+            float shade=1.f-.62f*f.opacity*easeBloom((.82f-abs(x))*3.3f)*easeBloom((.21f-distance)*7.4f);
+            for(int j=0;j<3;j++){v[j].r*=shade;v[j].g*=shade;v[j].b*=shade;}
+        }
+        for(int j=0;j<SKY_BANDS+2*97*9;++j){
+            Vertex& v=world[j<SKY_BANDS?BAND_START+j:DEEP_START+j-SKY_BANDS];
+            if(v.a<.001f || v.z>-.74f)continue;
+            float k=-1.9f/v.z,x=v.x*k;
+            if(fabsf(x)>.87f)continue;
+            float y=(v.y-1.65f)*k+.09f-arch(f,x);
+            float w=easeBloom((.87f-abs(x))*3.6f)*easeBloom((.31f-abs(y-.025f))*6.4f);
+            float fade=1.f-.62f*f.opacity*w;
+            v.r*=fade;v.g*=fade;v.b*=fade;
         }
     }
     for(auto& row:f.rows){
@@ -365,11 +435,13 @@ inline int draw(Field& f, Vertex* world, const float* data, float dt,float motio
     const float* points=data+index*stride+4;
     const float scale=rowScale[index];
     const float level=index==0?1.f:.55f;
+    if(!returning)row.timed=!index && f.pulse.timed;
+    const bool struck=row.timed && f.pulse.lit(row.serial);
     const float width=points[-3];
     float density=clamp(sqrtf(3400.f/max(1,row.count)),.79f,1.63f);
     float fill=clamp(sqrtf(max(.1f,width)*2.03f),.53f,1.26f);
     for(int i=0;i<row.count;i++){
-        Source& p=row.stars[i]; Vertex* v=world+3*p.id;
+        Source& p=row.stars[i]; if(f.excluded[p.id]==2)continue; Vertex* v=world+3*p.id; ensureAtlas(v,p.id);
         float r=p.phase,q=p.drift,z=p.tint,s=(i+.5f)/row.count;
         int k=min(grains-1,int(s*grains));
         float x=scale*cell(k,points),y=baseline[index]+scale*ordinate(k,points)+arch(f,x);
@@ -401,6 +473,8 @@ inline int draw(Field& f, Vertex* world, const float* data, float dt,float motio
             p.live.d=clamp(p.live.d,.8f,12.f);
             continue;
         }
+        const float tag=row.timed?controls[16+k]:0.f;
+        p.word=int(tag);
         float overlap=easeBloom((row.travel-.09f)/.51f);
         // Phase the flow across the score. The leading grains find the
         // stroke while the trailing ones are still travelling in from afar.
@@ -425,6 +499,8 @@ inline int draw(Field& f, Vertex* world, const float* data, float dt,float motio
             // A continuing row carries the same stroke grain, even as it
             // comes closer, brightens and takes the lead.
             p.live=u>=1.f?to:between(p.from,to,easeBloom(u));
+            if(row.timed) accent(f,p,struck,tag-p.word);
+            else if(!index && u>.65f && f.pulse.plain==row.serial)quiver(f,p,s);
             stamp(v,p.live,1.f);
             continue;
         }
@@ -447,9 +523,11 @@ inline int draw(Field& f, Vertex* world, const float* data, float dt,float motio
         a.g=blend(a.g,travelLevel*(.78f+.23f*l.g),wave*.94f);
         a.b=blend(a.b,travelLevel*(1.14f-.54f*warm),wave*.94f);
         p.live=a;
-        stamp(v,a,easeBloom(w*6.f));
+        if(row.timed && w>.60f)accent(f,p,struck,tag-p.word);
+        stamp(v,p.live,easeBloom(w*6.f));
     }
     }
+    carry(f,world,dt);
     return f.count;
 }
 }
