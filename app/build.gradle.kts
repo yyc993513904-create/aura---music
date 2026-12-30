@@ -26,8 +26,8 @@ android {
         applicationId = "com.taka.auravinyl"
         minSdk = 35
         targetSdk = 35
-        versionCode = 15
-        versionName = "2.0.14"
+        versionCode = 19
+        versionName = "2.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters.add("arm64-v8a") }

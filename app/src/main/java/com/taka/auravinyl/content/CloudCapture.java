@@ -38,7 +38,7 @@ final class CloudCapture {
             name = label(pkg);
             audibleStatus = name + " · 系统音频";
             quietStatus = "未收到声音，请在" + name + "播放可共享的歌曲";
-            dsp = new CloudDsp();
+            dsp = NETEASE.equals(pkg) ? CloudDsp.netEase() : new CloudDsp();
         }
     }
 
@@ -89,8 +89,9 @@ final class CloudCapture {
         current.boundary++;
         current.dsp.reset();
     }
-    static synchronized boolean read(float[] dst) {
-        if (current != null && current.dsp.read(dst, SystemClock.elapsedRealtime())) return true;
+    static synchronized boolean read(float[] dst,float[] five) {
+        Arrays.fill(five,0f);
+        if (current != null && current.dsp.read(dst, SystemClock.elapsedRealtime(),five)) return true;
         Arrays.fill(dst, 0f);
         return false;
     }

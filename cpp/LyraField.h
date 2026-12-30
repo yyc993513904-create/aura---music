@@ -113,7 +113,7 @@ struct LyraField {
         constexpr int rem[3]={2,10,22};
         return (j/3)*32+rem[j%3];
     }
-    void transform(Vertex* mesh,float dt,const Ensemble& g){
+    void transform(Vertex* mesh,float dt,const Ensemble& g,const FiveLight* five=nullptr){
         if(entrance<=.001f)return;
         locate(mesh,dt);
         const P ref=centre;
@@ -206,7 +206,7 @@ struct LyraField {
                 alpha*=(1.f+entrance*(.136f+.196f*remote))/shoulder;
             }
             if(!close && palms)alpha*=easeBehind(p);
-            if(ink>.001f||alpha!=1.f||light>0.f){
+            if(ink>.001f||alpha!=1.f||light>0.f||five){
                 P hue=spectrum[(unsigned(index)*2654435761u)>>28];
                 if(count==4){
                     // Tint by the depth of the emitter in the cloud. Broad,
@@ -216,11 +216,17 @@ struct LyraField {
                     hue=mix(hue,paint.high,.095f+.135f*stratum);
                 }
                 if(light>0.f)hue=mix(hue,paint.accent,min(.8f,light*.49f));
-                const float amount=ink*(.80f+.20f*paint.mono);
+                const float amount=ink*(.80f+.20f*paint.mono)*(five&&!close?1.f-.77f*five->blend:1.f);
                 // Primary dust and halos usually share a colour across the
                 // entire primitive. Preserve nonuniform hand highlights.
                 uint64_t rgba;memcpy(&rgba,&v->r,8);
                 tone(*v,hue,amount,alpha);
+                if(five&&!close&&!peripheral){
+                    const P d=(at-ref)*scale;
+                    float r=v->r,g=v->g,b=v->b;
+                    five->receive(d.x,d.y,d.z,r,g,b,entrance,count==4);
+                    v->r=r;v->g=g;v->b=b;
+                }
                 for(int k=1;k<count;k++){
                     uint64_t other;memcpy(&other,&v[k].r,8);
                     if(rgba==other)memcpy(&v[k].r,&v->r,8);
@@ -258,6 +264,14 @@ struct LyraField {
                 const float level=(point?.66f:1.f)*
                     (1.f+(point?.27f:impulse)*sky+.84f*edge+.086f*sound.light);
                 tone(v,hue,ink*(.75f+.25f*paint.mono+.16f*sky*(1.f-paint.mono)),level*easeBehind(pos(v)-eye));
+                if(five&&!point){
+                    float r=v.r,g=v.g,b=v.b;
+                    const bool cloud=i>=N*3+H*4+STARS*4&&i<N*3+H*4+STARS*4+8*40*7;
+                    const P where=cloud?(pos(v)-ref)*scale:(pos(v)-eye)*.12f;
+                    five->receive(where.x,where.y,where.z,r,g,b,cloud?entrance:entrance*.55f,true);
+                    float keep=cloud?1.f:(1.f-.54f*entrance*five->blend);
+                    v.r=r*keep;v.g=g*keep;v.b=b*keep;
+                }
             }
         };
         // No index range references the two archived effects.

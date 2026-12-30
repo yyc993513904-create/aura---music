@@ -30,6 +30,7 @@ internal object TideKernel {
     external fun release(world:Long)
     external fun ink(state:ByteBuffer, world:ByteBuffer, strokes:ByteBuffer,
                      dt:Float, motion:Float, travel:Float):Int
+    external fun lateLamp(stream:ByteBuffer, state:ByteBuffer, latest:ByteBuffer)
     external fun contact(dst:ByteBuffer,params:ByteBuffer,mask:Int)
     external fun write(world:Long,stream:ByteBuffer,scratch:ByteBuffer,params:ByteBuffer,film:Boolean):Boolean
 }
@@ -92,14 +93,19 @@ internal class TideGeometry(private val ride:TideSession,private val textures:Li
     private val fine=2912
     private val bands=baseVerts+fine*3
     private val glints=bands+8*65*7+4*49*7+2*97*9+10*33*5+2*49*5
-    private val verts=glints+640*3
+    private val original=glints+640*3
+    private val farX=45
+    private val farY=17
+    private val shells=10
+    private val verts=original+farX*farY*shells
     private val dustIndices=(n+fine+640)*3
     private val echoes=384
     private val haze=dustIndices+(stars+halos+echoes)*6+(rows-1)*(cols-1)*leaves*6
     private val panes=haze+6*6*(8*64+4*48)+6*8*2*96+6*4*10*32+6*4*2*48
     // The independent Lyra build never sends a film/ridge weight.
     // The first 384 independent quads here reuse the old inactive vertex range.
-    private val indexCount=panes+6*2*64*6
+    private val oldEnd=panes+6*2*64*6
+    private val indexCount=oldEnd+shells*(farX-1)*(farY-1)*6
     private val buffer=ByteBuffer.allocateDirect(verts*24).order(ByteOrder.nativeOrder())
     private val scratch=ByteBuffer.allocateDirect(n*32*4).order(ByteOrder.nativeOrder())
     private val filmFloats=scratch.asFloatBuffer()
@@ -127,7 +133,7 @@ internal class TideGeometry(private val ride:TideSession,private val textures:Li
     val model:ModelEntity
     private val registration=StageRegistration()
     init{
-        check(baseVerts==65473 && glints==83107 && verts==85027)
+        check(baseVerts==65473 && glints==83107 && original==85027 && verts==92677)
         val q=dustIndices+(halos+echoes)*6
         val d=RawMeshDescriptorBuilder().use{ b->
             b.streamLayout(RawMeshStreamLayout(0,0,24))
@@ -140,7 +146,8 @@ internal class TideGeometry(private val ride:TideSession,private val textures:Li
              .addSubMesh(dustIndices,(halos+echoes)*6,1,"vapour",PrimitiveType.TRIANGLES)
              .addSubMesh(q,haze-q,2,"wake",PrimitiveType.TRIANGLES)
              .addSubMesh(haze,panes-haze,4,"silhouette",PrimitiveType.TRIANGLES)
-             .addSubMesh(panes,indexCount-panes,3,"horizon",PrimitiveType.TRIANGLES).build()
+             .addSubMesh(panes,oldEnd-panes,3,"horizon",PrimitiveType.TRIANGLES)
+             .addSubMesh(oldEnd,indexCount-oldEnd,5,"deepLight",PrimitiveType.TRIANGLES).build()
         }
         mesh=d.use{desc-> RawMesh.create(desc).use{raw->
             check(raw.populateVertexBuffer(0){buffer.clear();it.put(buffer);true})
@@ -148,7 +155,7 @@ internal class TideGeometry(private val ride:TideSession,private val textures:Li
                 val w=buf.order(ByteOrder.nativeOrder()).asIntBuffer()
                 for(i in 0 until n*3)w.put(i)
                 for(i in baseVerts until bands)w.put(i)
-                for(i in glints until verts)w.put(i)
+                for(i in glints until original)w.put(i)
                 // Quads of diffused light sit on actual ink samples. No strips between hands and type.
                 for(i in 0 until stars+halos+echoes){
                     val j=if(i<halos)n*3+i*4 else if(i<halos+echoes)first+910+(i-halos)*4 else n*3+(i-echoes)*4
@@ -181,7 +188,10 @@ internal class TideGeometry(private val ride:TideSession,private val textures:Li
                 check(base==glints && w.position()==panes)
                 base=first
                 patch(2,65,7)
-                check(base==first+910 && w.position()==indexCount);true
+                check(base==first+910 && w.position()==oldEnd)
+                base=original
+                patch(shells,farX,farY)
+                check(base==verts && w.position()==indexCount);true
             })
             MeshResource.createWithRawMesh(raw,"TideStream")
         }}
@@ -201,6 +211,7 @@ internal class TideGeometry(private val ride:TideSession,private val textures:Li
         var epoch=0L
         var kickAt=0L
         var snapAt=0L
+        val partAt=LongArray(4)
         var submitted=0L
         var songMs=-1L
         var songSerial=Long.MIN_VALUE
@@ -210,6 +221,8 @@ internal class TideGeometry(private val ride:TideSession,private val textures:Li
     // Construct the UI snapshot outside the mailbox lock. Hand tracking
     // may query the runtime. A slow call must never park the geometry worker.
     private val input=java.nio.FloatBuffer.allocate(256)
+    private val nowLamp=ByteBuffer.allocateDirect(32).order(ByteOrder.nativeOrder())
+    private val nowFloats=nowLamp.asFloatBuffer()
     private val contactInput=ByteBuffer.allocateDirect(256*4).order(ByteOrder.nativeOrder())
     private val wiped=FloatArray(256)
     private val contactValues=contactInput.asFloatBuffer()
@@ -346,6 +359,7 @@ internal class TideGeometry(private val ride:TideSession,private val textures:Li
         registration.apply(model,input)
         s.keepsakes.writeKey(input)
         s.colors.apply(s,input)
+        for(i in 0..7)input.put(56+i,s.five[i])
         input.put(95,if(s.target)1f else -1f)
         input.put(94,when { s.nearOnDeck -> 2f; s.handsEnabled && s.target && s.ramp==1f -> 1f; else -> 0f })
         input.put(93,if(s.ramp==1f && s.target && s.visible && !s.deckOpen)1f else 0f)
@@ -372,6 +386,15 @@ internal class TideGeometry(private val ride:TideSession,private val textures:Li
             if(pending!=null)coalesced++
             if(kick>=oldKick)f.kickAt=t
             if(snap>=oldSnap)f.snapAt=t
+            // Slots 56..63 are inputs only until JNI consumes the queued frame.
+            // An already rendered slot contains output counters, never merge it.
+            val samePart=pending!=null && input.get(63)>.5f && p.get(63)>.5f && p.get(73)==input.get(73)
+            for(i in 0..3){
+                val idx=59+i
+                if(samePart && t-f.partAt[i]<85000000L && p.get(idx)>input.get(idx))
+                    input.put(idx,p.get(idx))
+                else f.partAt[i]=t
+            }
             p.clear()
             p.put(input)
             if(done!=null && done.params.get(95)>0f){
@@ -408,6 +431,12 @@ internal class TideGeometry(private val ride:TideSession,private val textures:Li
             // read of tracking data, keeping the simulation input unchanged.
             if(show.songSerial!=serial)show.songMs=-1L
             words?.frame(completed,t,s,show.params,show.songMs)
+            // Direct light may use a fresh onset while physics finishes the next pose.
+            if(s.ramp==1f && s.target && s.active && s.five[7]>.5f &&
+               show.songSerial==serial && show.film==null && show.params.get(165)>.98f){
+                nowFloats.clear(); nowFloats.put(s.five,0,8)
+                TideKernel.lateLamp(completed,show.uniform,nowLamp)
+            }
             val contactMask=show.params.get(95).toInt()
             if(contactMask>0){
                 // Ephemeral contact neighbourhoods for the two hands, tint and growth.
@@ -472,18 +501,18 @@ internal class TideGeometry(private val ride:TideSession,private val textures:Li
 
     // Decode once on a worker, publishing only after all atlases are ready.
     // An early exit releases partial loads and cannot resurrect a closed stage.
-    val atlases=remember(s){ArrayList<TextureResource>(5)}
+    val atlases=remember(s){ArrayList<TextureResource>(6)}
     var ready by remember(s){mutableStateOf(false)}
     LaunchedEffect(s){
         var published=false
         val started=SystemClock.elapsedRealtime()
         try{
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default){
-                for(name in arrayOf("prism.png","vapour.png","silk.png","fieldlight.png","loom/strata.png")){
+                for(name in arrayOf("prism.png","vapour.png","silk.png","fieldlight.png","loom/strata.png","aurorae.png")){
                     kotlinx.coroutines.currentCoroutineContext().ensureActive()
                     atlases.add(TextureResource.load(name,com.pico.spatial.core.ecs.LoadType.FROM_ASSETS,TextureCreateOption().apply{
                         colorSpace=TextureColorSpace.RAW
-                        mipmapMode=if(name=="loom/strata.png") TextureMipmapMode.GENERATE_ALL else TextureMipmapMode.NONE
+                        mipmapMode=if(name=="loom/strata.png"||name=="aurorae.png") TextureMipmapMode.GENERATE_ALL else TextureMipmapMode.NONE
                     }))
                 }
             }

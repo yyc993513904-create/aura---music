@@ -4,11 +4,12 @@ import java.util.Arrays;
 import java.util.function.Consumer;
 
 /** Adapt the selected player's 48 kHz stereo playback stream to the existing
- * session DSP, with a 100 Hz low attack clock and 20 Hz texture updates. No storage, global
+ * session DSP, with a 100 Hz low attack clock and 20 Hz phrase updates and optional 100 Hz stereo texture. No storage, global
  * mix or microphone. The optional sink borrows a frame for this call only.
  * Only the writer and reset serialize on this object. A null callback means a valid quiet observation. */
 final class CloudDsp {
     private static final int RATE=48000, HOP=RATE/20, N=1024;
+    private final NetEaseTexture texture;
     private final AuraSessionDsp detector=new AuraSessionDsp();
     private final PulseBass pulse=new PulseBass();
     private final LiveInputFrame latest=new LiveInputFrame();
@@ -16,6 +17,11 @@ final class CloudDsp {
     private final float[] work=new float[52];
     private final byte[] fft=new byte[N];
     private final double[] r=new double[N], g=new double[N];
+    private volatile FiveBus voices;
+    synchronized void attach(java.io.InputStream model) throws java.io.IOException {
+        if(texture==null)throw new IllegalStateException("NetEase only");
+        voices=new FiveBus(model);
+    }
     private volatile long packet=-1;
     private long musicMs;
     private int frames;
@@ -23,7 +29,9 @@ final class CloudDsp {
     private short left;
 
     CloudDsp(){this(null);}
-    CloudDsp(Consumer<float[]> listener){sink=listener;}
+    CloudDsp(Consumer<float[]> listener){this(listener,null);}
+    private CloudDsp(Consumer<float[]> listener,NetEaseTexture t){sink=listener;texture=t;}
+    static CloudDsp netEase(){return new CloudDsp(null,new NetEaseTexture());}
 
     boolean receiving(long nowMs){
         long p=packet;
@@ -32,11 +40,13 @@ final class CloudDsp {
     boolean audible(long nowMs){
         synchronized(latest){return latest.fresh(nowMs) || pulse.ready(nowMs);}
     }
-    boolean read(float[] dst,long nowMs){
+    boolean read(float[] dst,long nowMs){return read(dst,nowMs,null);}
+    boolean read(float[] dst,long nowMs,float[] five){
         synchronized(latest){
             boolean live=latest.read(dst,nowMs);
-            dst[35]=pulse.pop(nowMs);
-            return live || dst[35]>0;
+            dst[35]=voices==null?pulse.pop(nowMs):voices.consume(five,nowMs);
+            if(texture!=null)live=texture.merge(dst,nowMs) || live;
+            return live || dst[35]>0 || (five!=null && (five[5]>0 || five[6]>0));
         }
     }
 
@@ -46,7 +56,8 @@ final class CloudDsp {
         frames=0;
         left=0;
         hasLeft=false;
-        synchronized(latest){latest.clear(); pulse.reset();}
+        synchronized(latest){latest.clear(); pulse.reset(); if(texture!=null)texture.reset();}
+        if(voices!=null)voices.reset();
         detector.reset();
         wipe();
     }
@@ -79,6 +90,8 @@ final class CloudDsp {
 
     private void pair(short a,short b,long observed){
         pulse.sample(a,b,observed);
+        if(voices!=null)voices.sample(a,b,observed,pulse);
+        if(texture!=null)texture.sample(a,b,observed);
         int j=frames-(HOP-N);
         if(j>=0){
             r[j]=(a+b)/65536.;

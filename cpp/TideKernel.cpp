@@ -157,11 +157,12 @@ struct Horizon {
 };
 #include "Orbit.h"
 #include "MusicLight.h"
+#include "FiveLight.h"
 #include "AlbumInk.h"
 #include "PluckCurrent.h"
 struct Ensemble;
 struct DriftBuffer;
-struct Frame {const PluckCurrent* handFlow=nullptr;const DriftBuffer* drift=nullptr;Horizon sky;float filmWeight,ridgeWeight;Follow* follow;float* xyz; float source[3];float ramp,kernel;Tide undertow;Music music;Rip wave;Film* bloom;float inertia[5];Frame* pigment;const Orbit* orbit=nullptr;const Ensemble* interaction=nullptr;const AlbumInk* entry=nullptr;const MusicLight* lighting=nullptr;};
+struct Frame {const FiveLight* five=nullptr;const PluckCurrent* handFlow=nullptr;const DriftBuffer* drift=nullptr;Horizon sky;float filmWeight,ridgeWeight;Follow* follow;float* xyz; float source[3];float ramp,kernel;Tide undertow;Music music;Rip wave;Film* bloom;float inertia[5];Frame* pigment;const Orbit* orbit=nullptr;const Ensemble* interaction=nullptr;const AlbumInk* entry=nullptr;const MusicLight* lighting=nullptr;};
 struct Vertex {float x,y,z; __fp16 u,v,r,g,b,a;};
 #include "Ensemble.h"
 static_assert(sizeof(Vertex)==24 && BASE_TOTAL==65473 && FLOW_START==80967 && HAND_START==83107 && TOTAL==85027);
@@ -212,7 +213,7 @@ struct Contrast {
     }
 };
 struct Output {Vertex *v; float gate,glow; int glints;float fineGate=0.f,flow=0.f;Contrast contrast{};};
-inline void emit(Output& out,int i,float x,float h,float z,float radius,float u,float v,float pr,float pg,float pb,int hue,int energy,float gain,float mix,float cr,float cg,float cb){
+inline void emit(Output& out,int i,float x,float h,float z,float radius,float u,float v,float pr,float pg,float pb,int hue,int energy,float gain,float mix,float cr,float cg,float cb,float veil=0){
     const float d2=x*x+h*h+z*z;
     const float dist=sqrt(max(.000001f,d2)), flat=sqrt(max(.0000001f,x*x+z*z));
     // Bound screen cost even for lofts that graze the listener.
@@ -276,7 +277,7 @@ inline void emit(Output& out,int i,float x,float h,float z,float radius,float u,
     // Differentiate the pinprick and translucent haze without adding a pass.
     const float depth=clamp((dist-1.8f)*.137f,0.f,1.f);
     const float lens=1.f-out.fineGate*(wide?.044f:.157f-.071f*depth);
-    const float w=dist*crop*lens*(wide?.038f+.011f*seed:.009f+.009f*seed)*(hue<4?.72f:1.f);
+    const float w=dist*crop*lens*(1.f+1.55f*veil)*(wide?.038f+.011f*seed:.009f+.009f*seed)*(hue<4?.72f:1.f);
     const float tx=dx*w,tz=dz*w;
     const float f=w*.84f/dist, bx=-dz*h*f,byy=flat*f,bz=dx*h*f;
     const float l=out.gate*(1.f-.56f*out.fineGate*out.contrast.shadow({x/dist,h/dist,z/dist}))*(1.f-.28f*out.fineGate)*easeBloom((dist-.61f)*.68f)*out.glow*gain*gain*(.62f+.047f*energy)*(wide?.22f:.63f);
@@ -932,7 +933,7 @@ inline void buildCore(Frame& s, Output& out, int from=0, int until=16384) {
             const float *rgb=film->path+i*12+4;
             auto tint=[&](float to,int k){return to+(rgb[k]*exposure-to)*transfer;};
             emit(out,i,x,h,z,r,u,v,tint(pr,0),tint(pg,1),tint(pb,2),hue,energy,visibility*haloGain*cloudPass,light,cr,cg,cb);
-        }else emit(out,i,x,h,z,r,u,v,pr,pg,pb,hue,energy,visibility*cloudPass*(1.f-.54f*eclipse)*(1.f+(role==1?1.32f:.67f)*min(1.13f,soloGain)),light,cr,cg,cb);
+        }else emit(out,i,x,h,z,r,u,v,pr,pg,pb,hue,energy,visibility*cloudPass*(1.f-.54f*eclipse)*(1.f+(role==1?1.32f:.67f)*min(1.13f,soloGain)),light,cr,cg,cb,s.five ? .158f*s.five->blend : 0.f);
     }
 }
 
@@ -1981,9 +1982,10 @@ struct LightMemory {
         const float inflection=easeBloom((midShort-midBed-.018f)*5.1f);
         // A second attack starts a new short internal flare. Never move the
         // camera, the entire group, or the global material on receipt.
-        if(b[35]>.15f) {
+        const float localHit=s.five?s.five->hit:b[35];
+        if(localHit>.15f) {
             m.strikeTime=0.f;
-            m.strike=.35f+.65f*b[35];
+            m.strike=.35f+.65f*localHit;
         } else m.strikeTime+=dt;
         const float tail=m.strike*exp(-max(0.f,m.strikeTime-.044f)*27.f);
         m.accent=tail*(1.f-.23f*easeBloom((m.strikeTime-.095f)*14.f));
@@ -2149,6 +2151,7 @@ struct LiveWorld {
     Ensemble play;
     LyraField concert{};
     GrainStep history[Reach::cloud+FINE]{};
+    FiveLight parts{};
     MusicLight illumination{};
     DriftBuffer drift{};
     AlbumInk opening;
@@ -2160,12 +2163,12 @@ struct LiveWorld {
     alignas(64) float xyz[4*N];
     float carried=0,lowEdge=0,highEdge=0;
     void reset() {
-        illumination=MusicLight{};drift.frame+=2;play=Ensemble{};concert=LyraField{};orbit=Orbit{};s={};s.xyz=xyz;s.follow=&filter;filter.cloud=filter.veil=false;s.undertow.front=99.f;
+        parts=FiveLight{};illumination=MusicLight{};drift.frame+=2;play=Ensemble{};concert=LyraField{};orbit=Orbit{};s={};s.xyz=xyz;s.follow=&filter;filter.cloud=filter.veil=false;s.undertow.front=99.f;
         (void)Reach::map();(void)DustMask::get();opening.reset();memory={};carried=lowEdge=highEdge=0;
         pose.started=false;field.reset();
         field.sample(xyz,0);
     }
-    void tick(const float* bins,float dt,Vertex* dest,float ramp=1.f,float kernel=1.f,Film* bloom=nullptr,float depth=0.f,float softness=1.f,const float* notes=nullptr,float membrane=0.f,float ridge=0.f,const float* extra=nullptr) {
+    void tick(const float* bins,float dt,Vertex* dest,float ramp=1.f,float kernel=1.f,Film* bloom=nullptr,float depth=0.f,float softness=1.f,const float* notes=nullptr,float membrane=0.f,float ridge=0.f,const float* extra=nullptr,const float* tracks=nullptr) {
         // Integrate the field at 60 Hz. Preserve impulses across display frames
         // with no physics update, and consume them at most once across catchup.
         constexpr float h=1.f/60.f;
@@ -2190,6 +2193,7 @@ struct LiveWorld {
         s.interaction=&play;
         opening.advance(dt,ramp,bloom,!extra||extra[31]>=0.f,extra?int(extra[9]):0);
         s.entry=opening.strength>0?&opening:nullptr;
+        s.five=parts.step(tracks,extra?int(extra[9]):0,dt,bins)?&parts:nullptr;
         illumination.push(bins,dt,!extra || extra[10]>.5f);
         s.lighting=&illumination;
         float live[40];memcpy(live,bins,sizeof live);
@@ -2240,7 +2244,7 @@ struct LiveWorld {
         auto view=pose.prepare(s,dt,orbit.comfort?.80f:.40f);
         render(view,dest);
         seat(dest,depth,ramp,orbit.comfort);
-        concert.transform(dest,dt,play);
+        concert.transform(dest,dt,play,s.five);
         concert.finish(dest,play,illumination);
         // Clear the local ink glows even on frames without a lyric upload.
         memset(dest+BASE_TOTAL-OPAL-FACETS,0,(OPAL+FACETS)*sizeof(Vertex));
@@ -2315,9 +2319,18 @@ extern "C" JNIEXPORT jlong JNICALL Java_com_taka_auravinyl_content_TideKernel_op
 extern "C" JNIEXPORT void JNICALL Java_com_taka_auravinyl_content_TideKernel_release(JNIEnv *,jobject,jlong handle){
     delete reinterpret_cast<LiveWorld*>(handle);
 }
+extern "C" JNIEXPORT void JNICALL Java_com_taka_auravinyl_content_TideKernel_lateLamp(
+    JNIEnv* env,jobject,jobject stream,jobject state,jobject latest){
+    if(env->GetDirectBufferCapacity(stream)<int((TOTAL+FiveLight::length)*sizeof(Vertex))||
+       env->GetDirectBufferCapacity(state)<256*4||env->GetDirectBufferCapacity(latest)<8*4)return;
+    auto v=static_cast<Vertex*>(env->GetDirectBufferAddress(stream));
+    auto p=static_cast<float*>(env->GetDirectBufferAddress(state));
+    auto m=static_cast<float*>(env->GetDirectBufferAddress(latest));
+    if(v&&m&&p)FiveLight::touch(v+TOTAL,m,p+160);
+}
 extern "C" JNIEXPORT jboolean JNICALL Java_com_taka_auravinyl_content_TideKernel_write(
     JNIEnv *env,jobject,jlong handle,jobject stream,jobject work,jobject params,jboolean hasFilm) {
-    if(!handle || env->GetDirectBufferCapacity(stream)<int(TOTAL*sizeof(Vertex))||
+    if(!handle || env->GetDirectBufferCapacity(stream)<int((TOTAL+FiveLight::length)*sizeof(Vertex))||
        env->GetDirectBufferCapacity(work)<N*32*4||
        env->GetDirectBufferCapacity(params)<256*4) return JNI_FALSE;
     auto dest=static_cast<Vertex*>(env->GetDirectBufferAddress(stream));
@@ -2325,12 +2338,15 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_taka_auravinyl_content_TideKernel
     auto p=static_cast<float*>(env->GetDirectBufferAddress(params));
     if(!scratch||!dest||!p)return JNI_FALSE;
     Film film{scratch+4*N,scratch+16*N,scratch+19*N,reinterpret_cast<int*>(scratch+31*N),p[2],p[95]<0.f};
-    reinterpret_cast<LiveWorld*>(handle)->tick(p+4,p[3],dest,p[0],p[1],hasFilm?&film:nullptr,p[52],p[53],p+44,p[54],p[55],p+64);
+    reinterpret_cast<LiveWorld*>(handle)->tick(p+4,p[3],dest,p[0],p[1],hasFilm?&film:nullptr,p[52],p[53],p+44,p[54],p[55],p+64,p+56);
     // This slot belongs to the worker until JNI returns. Emit counters only.
     auto& w=*reinterpret_cast<LiveWorld*>(handle);
+    w.parts.writeSky(dest+TOTAL,p[0]);
     const auto& g=w.play;
     auto& c=w.concert;auto& silk=c.silk;
     std::fill_n(p+56,200,0.f);
+    for(int i=0;i<5;i++)p[160+i]=w.parts.energy[i];
+    p[165]=w.parts.blend;
     p[56]=silk.active;p[57]=silk.contacts;
     p[61]=p[88]=1000.f; // unit rate; all retired spatial commands are zero
     // The block clear keeps retired gesture slots 64..69 zero for existing clients.

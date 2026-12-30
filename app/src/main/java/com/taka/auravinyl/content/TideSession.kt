@@ -39,6 +39,7 @@ internal class TideSession(private val context:Context) {
     private val owner=System.identityHashCode(this)
     private val born=SystemClock.elapsedRealtime()
     val music=CoverPulse()
+    val five=FloatArray(8)
     val bins=FloatArray(LiveInputFrame.WIDTH)
     var permissionDenied by mutableStateOf(false)
     var requesting by mutableStateOf(false)
@@ -100,7 +101,7 @@ internal class TideSession(private val context:Context) {
         heardTrack=false
         active=false
         if(cloud) CloudCapture.nextTrack() else input.nextTrack()
-        bins.fill(0f)
+        five.fill(0f);bins.fill(0f)
         invalidateCover()
         note("track_boundary")
     }
@@ -166,7 +167,7 @@ internal class TideSession(private val context:Context) {
             captureId=null
         } else if(armed) input.stop()
         armed=false;active=false;pos=-1L
-        bins.fill(0f);status="频谱已断开"
+        five.fill(0f);bins.fill(0f);status="频谱已断开"
     }
     fun close(){
         closed=true;colors.close();disarm()
@@ -433,7 +434,8 @@ internal class TideSession(private val context:Context) {
             disarm()
             status=CloudCapture.status()
         }
-        val ok=armed && (if(cloud) CloudCapture.read(bins) else input.read(bins))
+        five.fill(0f)
+        val ok=armed && (if(cloud) CloudCapture.read(bins,five) else input.read(bins))
         if(armed)status=if(cloud) CloudCapture.status() else input.status
         if(ok)heardTrack=true
         pos=if(ok)now-born else -1L

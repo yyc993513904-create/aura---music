@@ -94,6 +94,11 @@ public final class CloudService extends Service {
             AudioRecord in = null;
             short[] block = new short[512 * 2];
             try {
+                if (CloudCapture.NETEASE.equals(session.player)) {
+                    try(java.io.InputStream m=getAssets().open("voices/five.bin")){
+                        session.dsp.attach(m);
+                    } catch(java.io.IOException e) { throw new IllegalStateException(e); }
+                }
                 android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO);
                 final int min = AudioRecord.getMinBufferSize(48000, AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT);
                 if (min <= 0) throw new IllegalStateException();
